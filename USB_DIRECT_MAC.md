@@ -229,4 +229,6 @@ handles the serial port and plain `pyserial` is enough).
       and overlays them onto the DIN write-base, so both panels reflect the device. Spill
       byte (`0x16`) and the tie nibble-packing in byte `0x70` mapped against the reference;
       full write→live-read→restore round-trip verified on loop #30.
-- [ ] Housekeeping: prune duplicated USB files from the old repo; post `FORUM_POST.md`.
+- [x] **Housekeeping:** old repo (`famc-liquid-router-a16-editor`) given an archive note on
+      `main` + `usb-midi` pointing here as the canonical USB editor (branch kept, not deleted).
+- [ ] *(deferred)* post `FORUM_POST.md` — ready; manual forum publish left to the user.

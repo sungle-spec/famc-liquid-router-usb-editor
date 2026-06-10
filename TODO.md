@@ -74,10 +74,13 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
 - [x] Loop-group slots are now editable + written (RE'd 2026-06-10).
 
 ## 5. Housekeeping
-- [ ] Decide whether to **prune the USB files from the old repo**
-      (`famc-liquid-router-a16-editor`, branch `usb-midi`) now that they live here.
-      They're currently duplicated (old repo = research archive).
-- [ ] Post `FORUM_POST.md` to the Fractal/FAMC forum (LF+ Editor on Apple Silicon).
+- [x] **Old repo pruned (non-destructively) 2026-06-10.** Chose to keep the `usb-midi`
+      branch as a research archive and add a pointer instead of deleting it. Both `main`
+      and `usb-midi` READMEs of `famc-liquid-router-a16-editor` now carry an archive note:
+      the USB-direct editor has moved here; that repo stays the MIDI/DIN editor.
+- [ ] **Post `FORUM_POST.md`** to the Fractal/FAMC forum — *deferred.* Post is finished
+      and ready; it's a manual publish (needs a forum login the editor can't do), so the
+      user will paste it when ready.
 - [ ] Both devices are at PID `0x6015` (working state). EEPROM backups in
       `scripts/ARTIFACTS/` if a revert is ever needed.
 
