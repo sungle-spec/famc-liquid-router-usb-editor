@@ -1,7 +1,16 @@
 """
-FAMC Liquid Router A-16 — Editor v11
+FAMC Liquid Router A-16 — USB Direct Editor (read + write)
 
-CONFIRMED PROTOCOL:
+Talks to the Router over ONE USB cable, natively on Apple Silicon — no MIDI
+interface, no DIN cables, no kext. The device's FTDI EEPROM PID is set to the
+standard 0x6015 so macOS exposes it as /dev/cu.usbserial-* (see USB_DIRECT_MAC.md).
+
+  READ  : handshake into Editor Mode @230400, pull the v6 preset stream, decode.
+  WRITE : send the device's 512-byte preset packet (built by splice_preset) over
+          the same serial link after the handshake; the device ACKs f0 09 f7.
+          The write packet is transport-agnostic with the old DIN MIDI path.
+
+CONFIRMED PROTOCOL (the 512-byte write packet):
   256 presets, each a 512-byte sysex packet (F0 .. F7).
 
   Per-slot byte offsets (raw file bytes, slot = preset_idx * 512 in a full dump):
@@ -22,14 +31,15 @@ CONFIRMED PROTOCOL:
     - Routing / gain regions use (lo, hi): existing nibble_dec convention
 
   Write: NEVER reconstruct from decoded payload alone — name lives at +0x0B
-  which was previously treated as "schema" and clobbered on every write (v10 bug).
-  Instead, start from the preset's raw bytes and splice edits in place.
+  which was previously treated as "schema" and clobbered on every write.
+  Instead, start from the preset's raw bytes and splice edits in place
+  (splice_preset). The write base comes from a real DIN dump of this device
+  (scripts/ARTIFACTS/lr_din_phase1.syx); live v6 preset state is overlaid on top.
 
-Run:  python app.py  →  http://localhost:5001
-Mac:  pip3 install flask flask-socketio python-rtmidi
-Win:  pip  install flask flask-socketio python-rtmidi
+Run:  python app.py  →  http://localhost:5005
+Deps: pip3 install flask flask-socketio pyserial   (see requirements.txt)
 """
-import time, platform
+import os, time, platform, threading
 from collections import defaultdict
 from flask import Flask, jsonify, request, render_template_string
 from flask_socketio import SocketIO
@@ -85,16 +95,18 @@ NAME_NICK_OFF, NAME_NICK_LEN = 0x27, 8    # nick:      8 chars  = 16 bytes
 TRIM_OFF, TRIM_N = 0xFD, 16               # 16 channels × 2 bytes each
 AMP_OFF,  AMP_N  = 0x140, 4               # 4 switches × 2 bytes each
 MODE_OFF = 0xC5                           # single byte (hi nibble); shares with gain ch7
-GAIN_FILE_OFF = 0xB8                      # 16 channels × 2 bytes each, (lo,hi)
+GAIN_FILE_OFF = 0xBA                      # 16 channels × 2 bytes each, (lo,hi).
+                                         # WAS 0xB8 (off by 2) — that overlapped
+                                         # loop-group-2 slot 16 and misdecoded ch1.
+                                         # Verified vs v6 over USB 2026-06-10.
 
-# Per-preset loop groups (raw, not nibble-encoded)
-# Each group: 16 slots × 2 bytes = 32 bytes. Slot = (loop_ref, flags).
-#   loop_ref: 0 = disabled/unassigned, 1..30 = Loop Definition number
-#   flags bit 3 (0x08): 0 = init ON, 1 = init OFF
+# Per-preset loop groups (raw, not nibble-encoded). Each group: 16 slots × 2 bytes.
+#   byte[i*2]   = (init << 7) | loop_ref   (loop_ref 0=empty, 1..30 = Loop #NNN)
+#   byte[i*2+1] = 0  (ignored by the device — the value byte carries init+ref)
+# Confirmed by USB write/read-back: the device's v6 loop byte == this even byte.
 LOOP_G1_OFF = 0x7A
 LOOP_G2_OFF = 0x9A
 LOOP_SLOTS_PER_GROUP = 16
-LOOP_FLAG_INIT_OFF = 0x08
 
 # Loop definitions (global section)
 LOOPDEF_BASE   = 0x020000
@@ -200,46 +212,32 @@ def decode_mode(raw):
 def decode_loop_group(raw, group_off):
     """Return list of 16 slots as {'loop': 0..30, 'init': 'on'|'off'}.
 
-    Flag semantics per encode_loop_group: bit 3 (0x08) set = ON, clear = OFF.
+    Each slot's value byte (even offset) is the device's v6 loop byte:
+    bit 7 = init ON, low 7 bits = loop_ref (0 = empty). The odd byte is unused.
     """
     slots = []
     for i in range(LOOP_SLOTS_PER_GROUP):
-        loop_ref = raw[group_off + i*2]
-        flag     = raw[group_off + i*2 + 1]
-        if loop_ref == 0:
-            init_on = True   # default view for empty slots
-        else:
-            init_on = (flag & LOOP_FLAG_INIT_OFF) != 0
-        slots.append({'loop': loop_ref, 'init': 'on' if init_on else 'off'})
+        b = raw[group_off + i*2]
+        slots.append({'loop': b & 0x7F, 'init': 'on' if (b & 0x80) else 'off'})
     return slots
 
 def encode_loop_group(slots):
     """Convert list of 16 slot dicts into 32 raw bytes.
 
-    Flag byte semantics — the majority of device-written "init ON" slots
-    (slot5_on.syx: preset 15 slots 1-6 all set init ON via device front
-    panel → all flags ended up 0x08):
-      - Unassigned slot (loop_ref=0): flag = 0
-      - Assigned slot with init ON:  flag = 0x08
-      - Assigned slot with init OFF: flag = 0x00
-
-    (An isolated preset-0 slot that showed flag=0x00 for "init ON" was
-    likely a default value before the user explicitly toggled init; device
-    appears to only write 0x08 when user presses B11 to toggle.)
+    The device's v6 loop byte goes in the even byte: (init<<7) | loop_ref.
+    The odd byte is ignored by the device (verified via USB write/read-back
+    2026-06-10: writing even=0x03/odd=0x08 read back as init-OFF, proving the
+    flag byte does nothing). Empty slot (loop_ref 0) → 0x00.
 
     Slot 1 firmware quirk: the A-16 treats the first assigned slot of each
-    group as the input/source and always loads it as bypassed regardless
-    of flag. Pressing slot-1's button on the device activates it normally.
+    group as the input/source and always loads it bypassed regardless of init.
     """
     out = bytearray(LOOP_SLOTS_PER_GROUP * 2)
     for i, s in enumerate(slots[:LOOP_SLOTS_PER_GROUP]):
         loop_ref = max(0, min(30, int(s.get('loop', 0))))
-        init_on  = s.get('init', 'on') == 'on'
-        out[i*2] = loop_ref
-        if loop_ref == 0:
-            out[i*2 + 1] = 0
-        else:
-            out[i*2 + 1] = LOOP_FLAG_INIT_OFF if init_on else 0
+        if loop_ref:
+            init_on = s.get('init', 'on') == 'on'
+            out[i*2] = (0x80 if init_on else 0) | loop_ref
     return bytes(out)
 
 # ── Loop definition helpers (global section) ───────────────────────────────────
@@ -464,50 +462,51 @@ def load_bytes(data_bytes):
     log('success',f"Loaded {len(msgs)} msgs, {len(dump_map)} presets")
     return len(msgs)
 
-# ── MIDI ───────────────────────────────────────────────────────────────────────
-midi_out=None; midi_in=None; _sx=bytearray()
+# ── USB write transport ─────────────────────────────────────────────────────────
+# Writes reuse the device's proven 512-byte preset packet over the USB serial
+# link: handshake into Editor Mode, send the packet, read the ACK (f0 09 f7).
+# Transport-agnostic with the old DIN path; validated in scripts/lr_usb_write.py.
+# One lock serialises all serial access so a write and a dump can't collide.
+_usb_lock = threading.Lock()
 
-def list_ports():
+def _usb_open():
+    """Open /dev/cu.usbserial-* @230400, assert DTR+RTS, handshake into Editor
+    Mode. Returns an open pyserial handle (caller closes it)."""
+    import serial
+    port = usb_find_port()
+    if not port:
+        raise RuntimeError('No /dev/cu.usbserial device — Router plugged in and at PID 0x6015?')
+    ser = serial.Serial(port, USB_BAUD, timeout=0.2); ser.dtr = True; ser.rts = True
+    time.sleep(0.3); ser.reset_input_buffer()
+    ser.write(bytes([0xF0, 0, 0, USB_MODEL, 0x0F, 0x0F, 0xC9, 0, 0, 0, 0, 0xF7]))
+    ser.flush(); time.sleep(0.3); ser.reset_input_buffer()      # -> Editor Mode
+    return ser
+
+def tx(data, ser=None, wait=0.4, require_ack=True):
+    """Send one sysex packet to the device over USB and read its ACK.
+    If `ser` is given (an already-handshaked port, e.g. from restore-all) it's
+    reused; otherwise a fresh connection is opened/handshaked/closed under the
+    serial lock. The device ACKs a preset write with f0 09 f7. With
+    require_ack=False (bulk restore of mixed message types) a missing ACK is
+    logged but not treated as failure."""
+    own = ser is None
     try:
-        import rtmidi
-        mo=rtmidi.MidiOut(); mi=rtmidi.MidiIn()
-        return [{'id':i,'name':n} for i,n in enumerate(mo.get_ports())], \
-               [{'id':i,'name':n} for i,n in enumerate(mi.get_ports())]
-    except Exception as e: log('error',str(e)); return [],[]
-
-def open_out(idx):
-    global midi_out
-    try:
-        import rtmidi; midi_out=rtmidi.MidiOut(); midi_out.open_port(idx)
-        log('success',f"OUT [{idx}]"); return True
-    except Exception as e: log('error',str(e)); return False
-
-def open_in(idx):
-    global midi_in,_sx
-    try:
-        import rtmidi; _sx=bytearray(); midi_in=rtmidi.MidiIn()
-        midi_in.open_port(idx)
-        midi_in.ignore_types(sysex=False,timing=True,active_sense=True)
-        midi_in.set_callback(_rx_cb)
-        log('success',f"IN [{idx}]"); return True
-    except Exception as e: log('error',str(e)); return False
-
-def _rx_cb(msg,_=None):
-    global _sx
-    b,__=msg; _sx.extend(b)
-    if 0xF7 in b: raw=bytes(_sx); _sx=bytearray(); _on_rx(raw)
-
-def _on_rx(data):
-    log('rx',f"RX {len(data)}B")
-    m=parse_msg(data)
-    if m and m['type']==0x0A:
-        dump_map[m['preset']]=m; dump_msgs.append(m)
-        socketio.emit('rx',{'preset':m['preset']})
-
-def tx(data):
-    # USB Direct editor is READ-ONLY in Phase 2 — writes land in Phase 3.
-    log('error', 'USB Direct editor is read-only (device writes not enabled yet)')
-    return False
+        if own:
+            _usb_lock.acquire()
+            ser = _usb_open()
+        ser.write(bytes(data)); ser.flush()
+        time.sleep(wait)
+        ack = ser.read(ser.in_waiting or 1)
+        ok = bool(ack) or not require_ack
+        log('success' if ok else 'error',
+            f'USB write {len(data)}B → ack {ack.hex() if ack else "(none)"}')
+        return ok
+    except Exception as e:
+        log('error', f'USB write failed: {e}')
+        return False
+    finally:
+        if own and ser is not None:
+            ser.close(); _usb_lock.release()
 
 # ── USB Direct transport (v6 protocol over /dev/cu.usbserial @ 230400) ──────────
 # See USB_DIRECT_MAC.md. Device must be at FTDI PID 0x6015 (native serial port).
@@ -516,6 +515,13 @@ USB_MODEL = 0x7A          # Liquid Router model byte
 V6_REC_LEN = 250
 _MODE_MAP = {0: 'loop', 1: 'route', 2: 'fade', 3: 'hard'}
 
+# Write-base reference: a real full DIN dump of THIS device. The v6 USB read
+# gives decoded preset fields but no 512-byte write packet (and nothing for
+# global ties / loop-defs). This reference supplies the write-base packets,
+# ties and loop-defs; live v6 preset state is overlaid on top at connect time.
+DIN_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             'scripts', 'ARTIFACTS', 'lr_din_phase1.syx')
+
 def usb_find_port():
     import glob
     g = glob.glob('/dev/cu.usbserial-*')
@@ -523,23 +529,20 @@ def usb_find_port():
 
 def usb_pull_dump():
     """Handshake + pull a full v6 dump. Returns (raw_bytes, port_name)."""
-    import serial, time
-    port = usb_find_port()
-    if not port:
-        raise RuntimeError('No /dev/cu.usbserial device found — is the Router plugged in and at PID 0x6015?')
-    ser = serial.Serial(port, USB_BAUD, timeout=0.2); ser.dtr = True; ser.rts = True
-    time.sleep(0.3); ser.reset_input_buffer()
-    mk = lambda *body: bytes([0xF0, 0, 0, USB_MODEL, *body, 0xF7])
-    ser.write(mk(0x0F, 0x0F, 0xC9, 0, 0, 0, 0)); ser.flush(); time.sleep(0.3)   # handshake -> Editor Mode
-    for x in (0xCA, 0x05, 0x0D, 0x0F):
-        ser.write(mk(0x0F, 0x0F, x)); ser.flush(); time.sleep(0.25)            # get-commands
-    buf = bytearray(); t0 = time.time(); last = t0
-    while time.time() - t0 < 10:
-        n = ser.in_waiting; c = ser.read(n if n else 1)
-        if c: buf.extend(c); last = time.time()
-        elif buf and time.time() - last > 1.5: break
-    ser.close()
-    return bytes(buf), port
+    with _usb_lock:
+        ser = _usb_open()                                   # opens + C9 handshake
+        try:
+            mk = lambda *body: bytes([0xF0, 0, 0, USB_MODEL, *body, 0xF7])
+            for x in (0xCA, 0x05, 0x0D, 0x0F):
+                ser.write(mk(0x0F, 0x0F, x)); ser.flush(); time.sleep(0.25)   # get-commands
+            buf = bytearray(); t0 = time.time(); last = t0
+            while time.time() - t0 < 10:
+                n = ser.in_waiting; c = ser.read(n if n else 1)
+                if c: buf.extend(c); last = time.time()
+                elif buf and time.time() - last > 1.5: break
+            return bytes(buf), ser.port
+        finally:
+            ser.close()
 
 def _v6_records(dump):
     i = 0
@@ -582,22 +585,39 @@ def _v6_decode(rec):
             'loop_g1': g1, 'loop_g2': g2}
 
 def usb_load():
-    """Pull a v6 dump and populate dump_map / PRESET_NAMES (the model the UI reads)."""
+    """Pull a live v6 dump over USB and build the editor model.
+
+    The v6 read gives decoded preset fields but no 512-byte write packet, and
+    nothing for global ties / loop-defs (not in the v6 stream). So we first load
+    a real DIN reference dump of this device — populating dump_raw (ties +
+    loop-defs), dump_msgs (Restore-All originals) and per-preset 'raw' write-base
+    packets — then overlay the LIVE v6 preset state on top for display. Each
+    preset keeps the DIN 'raw' as its write base; sendPreset() re-sends every
+    field, so live state + edits always win and the base only supplies the
+    header + un-decoded regions."""
+    # 1) DIN reference -> dump_raw / dump_msgs / dump_map(with 'raw') / loopdefs
+    try:
+        load_bytes(open(DIN_REFERENCE, 'rb').read())
+    except Exception as e:
+        raise RuntimeError(f'Cannot load write-base reference {DIN_REFERENCE}: {e}')
+    din_base = {idx: m.get('raw') for idx, m in dump_map.items()}
+    # 2) live v6 over USB
     raw, port = usb_pull_dump()
     if len(raw) < 256 * V6_REC_LEN:
         raise RuntimeError(f'Short/garbled dump ({len(raw)} bytes) — reconnect and try again')
     recs = _v6_records(raw)
-    dump_map.clear(); dump_msgs.clear()
+    # 3) overlay live decoded fields; keep the DIN 512-byte packet as write base
     for idx in range(256):
         p = _v6_decode(recs[idx])
         dump_map[idx] = {'connections': p['connections'], 'gains': p['gains'], 'trim': p['trims'],
                          'amps': p['amps'], 'mode': p['mode'],
                          'name_full': p['name'], 'name_nick': p['nick'],
-                         'loop_g1': p['loop_g1'],
-                         'loop_g2': p['loop_g2'],
-                         'schema': 5, 'usb': True}
+                         'loop_g1': p['loop_g1'], 'loop_g2': p['loop_g2'],
+                         'schema': 5, 'usb': True,
+                         'raw': din_base.get(idx)}
         PRESET_NAMES[idx] = p['name']
-    log('success', f'USB Direct: read {len(recs)} presets from {port}')
+    log('success', f'USB Direct: {len(recs)} live presets from {port} '
+                   f'(write-base + ties/loop-defs from DIN reference)')
     return len(recs), port
 
 # ── Flask ──────────────────────────────────────────────────────────────────────
@@ -663,29 +683,44 @@ def api_write_preset():
         return jsonify({'ok':False,
             'error':f'Preset {pidx+1} not in loaded dump. Load a full SysEx dump first.'})
 
+    # SURGICAL WRITE: only splice fields the user actually changed vs the loaded
+    # state. The 512-byte base packet already holds correct bytes for everything
+    # else (Phase 3 proved an identity write = 0 changes), so leaving a field out
+    # writes its existing value back untouched. Keeps each edit isolated.
     updates = {}
     if 'connections' in d:
-        updates['connections'] = [(c[0],c[1]) for c in d['connections']]
+        newc = [(c[0], c[1]) for c in d['connections']]
+        curc = sorted(tuple(x) for x in (m.get('connections') or []))
+        if sorted(newc) != curc:
+            updates['connections'] = newc
     for k in ('name_full','name_nick','trim','amps','gains','mode','loop_g1','loop_g2'):
-        if k in d and d[k] is not None:
+        if k in d and d[k] is not None and d[k] != m.get(k):
             updates[k] = d[k]
+    if not updates:
+        return jsonify({'ok':True,'bytes':0,'noop':True})   # nothing changed
 
-    pkt = splice_preset(m['raw'], updates)
-    if not midi_out:
+    if not m.get('raw'):
         return jsonify({'ok':False,
-            'error':'MIDI OUT port not connected. Open Settings → MIDI Connection and click Connect.'})
+            'error':f'No write-base for preset {pidx+1}. Click Connect to load the device.'})
+    pkt = splice_preset(m['raw'], updates)
+    if not usb_find_port():
+        return jsonify({'ok':False,
+            'error':'Router not found on USB. Plug it in (at PID 0x6015) and click Connect.'})
     ok = tx(pkt)
     if ok:
-        # Update dump_map (the "current working state" view) so subsequent
-        # /api/preset reads reflect what we just sent.
-        # IMPORTANT: do NOT mutate dump_msgs — that list is the immutable
-        # copy of the loaded file, used by Restore All to revert edits.
-        m2 = parse_msg(pkt)
-        if m2 and m2['type'] == 0x0A:
-            dump_map[pidx] = m2
+        # Keep the working-state view in sync WITHOUT switching to DIN-decoded
+        # values: apply the same edits to the existing v6 entry and store the new
+        # base packet. (Replacing with parse_msg(pkt) would change the gains
+        # representation and break the next surgical diff.) dump_msgs stays
+        # immutable — it's what Sync All re-sends.
+        for k, v in updates.items():
+            m[k] = v
+        m['raw'] = pkt
+        if 'name_full' in updates:
+            PRESET_NAMES[pidx] = updates['name_full']
         return jsonify({'ok':True,'bytes':len(pkt)})
     return jsonify({'ok':False,'bytes':len(pkt),
-        'error':'MIDI transmission failed. Check the activity log for details.'})
+        'error':'USB write failed. Check the activity log for details.'})
 
 @app.route('/api/loopdefs')
 def api_loopdefs():
@@ -702,9 +737,9 @@ def api_global_ties():
                         'loaded': bool(dump_raw)})
     # POST
     if not dump_raw:
-        return jsonify({'ok':False, 'error':'Load a .syx dump first.'})
-    if not midi_out:
-        return jsonify({'ok':False, 'error':'MIDI OUT port not connected.'})
+        return jsonify({'ok':False, 'error':'Connect to the Router first.'})
+    if not usb_find_port():
+        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
     ties = (request.json or {}).get('ties') or {}
     new_raw = bytearray(dump_raw)
     apply_global_ties(new_raw, ties)
@@ -721,9 +756,9 @@ def api_write_loopdef():
     """Apply edits to a loop definition and transmit the record sysex."""
     global dump_raw, loopdefs
     if not dump_raw:
-        return jsonify({'ok':False, 'error':'Load a .syx dump first.'})
-    if not midi_out:
-        return jsonify({'ok':False, 'error':'MIDI OUT port not connected.'})
+        return jsonify({'ok':False, 'error':'Connect to the Router first.'})
+    if not usb_find_port():
+        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
     d = request.json or {}
     idx = int(d.get('idx', -1))
     if not (0 <= idx < LOOPDEF_COUNT):
@@ -741,32 +776,28 @@ def api_write_loopdef():
 
 @app.route('/api/restore_all',methods=['POST'])
 def api_restore_all():
+    global dump_map
     if not dump_msgs: return jsonify({'ok':False,'error':'Nothing loaded'})
-    if not midi_out:  return jsonify({'ok':False,'error':'MIDI OUT not connected'})
+    if not usb_find_port():
+        return jsonify({'ok':False,'error':'Router not found on USB. Plug it in and click Connect.'})
     total = len(dump_msgs)
-    # Emit start event
     socketio.emit('restore_progress', {'sent':0,'total':total,'phase':'start'})
     sent = 0
-    for m in dump_msgs:
-        if not tx(m['raw']):
-            socketio.emit('restore_progress',
-                {'sent':sent,'total':total,'phase':'error',
-                 'error':f'TX failed at message {sent+1}'})
-            return jsonify({'ok':False,'sent':sent,'total':total,
-                            'error':f'Failed at message {sent+1}'})
-        sent += 1
-        # Emit progress every 10 messages to avoid flooding
-        if sent % 10 == 0 or sent == total:
-            socketio.emit('restore_progress',
-                {'sent':sent,'total':total,'phase':'progress'})
-        # Pace to roughly match MIDI wire speed (31250 baud = ~3KB/s).
-        # 512-byte packet needs ~130ms on the wire; 150ms sleep keeps the
-        # OS queue from outrunning the cable.
-        time.sleep(0.15)
-    # Restore sent the original (unedited) packets to the device, so reset
-    # dump_map back to those originals too — this discards any in-memory edits
-    # and keeps the editor view in sync with what the device now has.
-    global dump_map
+    # One handshake, stream every original packet on the same connection.
+    # Mixed message types (presets + ties + loop-defs + names) — ack is
+    # best-effort here, so a quiet non-preset record doesn't abort the sweep.
+    with _usb_lock:
+        ser = _usb_open()
+        try:
+            for m in dump_msgs:
+                tx(m['raw'], ser=ser, wait=0.15, require_ack=False)
+                sent += 1
+                if sent % 10 == 0 or sent == total:
+                    socketio.emit('restore_progress',
+                        {'sent':sent,'total':total,'phase':'progress'})
+        finally:
+            ser.close()
+    # Device now matches the loaded originals — reset dump_map to them.
     new_map = {}
     for m in dump_msgs:
         if m.get('type') == 0x0A:
@@ -1281,11 +1312,10 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   <div class="tbt red" onclick="showPanel('loopdefs')"><div class="ic">⟲</div>Define Loops</div>
   <div class="tbt red" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
   <div class="tsep"></div>
-  <div class="tbt" onclick="getFromDevice()"><div class="ic">⬇</div>Get from LR</div>
   <div class="tbt" onclick="sendPreset()"><div class="ic">⬆</div>Send to LR</div>
   <div class="tsep"></div>
-  <div class="tbt" onclick="restoreAll()" title="Sync all from loaded dump"><div class="ic">🔄</div>Sync</div>
-  <div class="tbt red" onclick="connectMidi()"><div class="ic">🔌</div>Connect</div>
+  <div class="tbt" onclick="restoreAll()" title="Rewrite every preset from the device reference"><div class="ic">🔄</div>Sync All</div>
+  <div class="tbt red" onclick="connectUSB()"><div class="ic">🔌</div>Connect</div>
   <!-- Hidden file inputs -->
   <input type="file" id="fi-json" accept=".json" style="display:none" onchange="onJSONFile(this)">
   <input type="file" id="fi-syx"  accept=".syx"  style="display:none" onchange="onSYXFile(this)">
@@ -1397,7 +1427,7 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 
 <!-- ============================================================================
      Settings panel — Preset Mode, Unbuffered Wiring, AMP Switch Overrides,
-     Group 1/2 Loop Sequences, plus MIDI Connection, SysEx, Names.
+     Group 1/2 Loop Sequences, plus USB Connection, Backup/Restore, Names.
 ============================================================================ -->
 <div id="pnl-settings" class="pv act">
 
@@ -1480,7 +1510,7 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
     </div>
   </div>
 
-  <!-- Group 1 + Group 2 Loop Sequences — 16 slots each, read-only for now -->
+  <!-- Group 1 + Group 2 Loop Sequences — 16 slots each -->
   <div class="f2">
     <div class="card">
       <div class="ct">Group 1 Loop Sequence</div>
@@ -1505,33 +1535,29 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
     </div>
   </div>
 
-  <!-- MIDI + SysEx + Names, each its own card -->
+  <!-- Connection + Backup/Restore + Names, each its own card -->
   <div class="card">
-    <div class="ct">USB Direct Connection &nbsp;<span style="color:#cc8844">(read-only)</span></div>
-    <div class="f2">
-      <div><label>MIDI OUT → LR MIDI IN</label><select id="sel-out"></select></div>
-      <div><label>MIDI IN ← LR MIDI OUT</label><select id="sel-in"></select></div>
-    </div>
-    <div class="fg" style="margin-top:8px">
-      <button class="btn g" onclick="connectMidi()">⚡ Connect</button>
-      <button class="btn"   onclick="loadPorts()">↺ Refresh Ports</button>
+    <div class="ct">USB Direct Connection</div>
+    <div class="fg" style="margin-top:4px">
+      <button class="btn g" onclick="connectUSB()">⚡ Connect</button>
       <span id="midi-status" style="color:#666;font-size:10px;margin-left:8px"></span>
     </div>
     <p style="color:#666;font-size:10px;margin-top:8px">
-      USB MIDI interface IN ← LR MIDI OUT &nbsp;|&nbsp; OUT → LR MIDI IN<br>
-      <b style="color:#999">If your interface wasn't plugged in at startup,</b> click ↺ Refresh Ports.
+      One USB cable — the Router shows up as <code>/dev/cu.usbserial-*</code> (FTDI PID 0x6015).
+      Connect reads all 256 presets live and enables Send. If a connect returns nothing,
+      press <b style="color:#999">[sel]</b> on the device to return to its normal preset screen.
     </p>
   </div>
 
   <div class="card">
-    <div class="ct">Load SysEx Dump</div>
+    <div class="ct">Backup &amp; Restore</div>
     <p style="color:#666;font-size:10px;margin-bottom:8px">
-      Required before sending presets to device.<br>
-      To dump from LR: <b style="color:#999">Menu → Utility → Full MIDI Dump</b>
+      Connect already pulls the live device. Optionally load a saved <b>.syx</b> backup to
+      view it, or rewrite every preset on the device from the loaded reference.
     </p>
     <div class="fg">
-      <button class="btn g" onclick="document.getElementById('fi-syx').click()">📂 Browse .syx…</button>
-      <button class="btn r" onclick="restoreAll()">⬆ Restore All to LR</button>
+      <button class="btn g" onclick="document.getElementById('fi-syx').click()">📂 Load .syx…</button>
+      <button class="btn r" onclick="restoreAll()">⬆ Sync All to LR</button>
       <button class="btn"   onclick="clearDump()">🗑 Clear</button>
     </div>
     <div id="syx-status" style="font-size:10px;color:#666;margin-top:6px"></div>
@@ -1600,7 +1626,6 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
     <div style="flex:1"></div>
     <span id="unsaved" style="color:#ffcc00;font-weight:bold"></span>
     <button class="cbt g" onclick="sendPreset()">⬆ Send to LR</button>
-    <button class="cbt b" onclick="getFromDevice()">⬇ Get from LR</button>
   </div>
   <div class="route-wrap">
     <div class="route-area" id="rarea">
@@ -1750,7 +1775,7 @@ async function init() {
 
   buildTabs();
   buildNameInputs();
-  await loadPorts();
+  await usbStatus();
   await loadPreset();
   setInterval(refreshLog, 6000);
 }
@@ -1774,7 +1799,7 @@ function showPanel(name) {
   }
   if(sbTarget) sbTarget.classList.add('act');
   // Auto-refresh ports when Settings opens (catches hot-plugged devices)
-  if(name==='settings') loadPorts();
+  if(name==='settings') usbStatus();
   // Redraw cables when Routes opens (SVG needs visible container)
   if(name==='routes') setTimeout(drawCables, 30);
   // Re-render mixers when opening Trim/Gain (fader heights may need layout)
@@ -1843,30 +1868,19 @@ function updateDisp(){
   }
 }
 
-// ── MIDI ──────────────────────────────────────────────────────────────────────
-async function loadPorts(){
+// ── USB connection ────────────────────────────────────────────────────────────
+async function usbStatus(){
   const d = await fetch('/api/ports').then(r=>r.json());
-  ['sel-out','sel-in'].forEach((id,side)=>{
-    const s=document.getElementById(id);
-    const list = side?d.in:d.out;
-    s.innerHTML='<option value="">'+
-      (list.length ? `-- ${side?'IN':'OUT'} (${list.length} found) --`
-                   : `-- NO ${side?'IN':'OUT'} PORTS (plug in device and click Refresh) --`)
-      +'</option>';
-    list.forEach(p=>{
-      const label = p.name || `Port ${p.id} (name unavailable)`;
-      const o=new Option(`[${p.id}] ${label}`, p.id); s.add(o);
-      if(p.name && /usb.*midi|midi.*usb/i.test(p.name)) s.value=p.id;
-    });
-  });
   const statusEl = document.getElementById('midi-status');
   if(statusEl){
-    statusEl.textContent = `Detected: ${d.out.length} OUT, ${d.in.length} IN ports`;
-    statusEl.style.color = (d.out.length && d.in.length) ? '#44cc44' : '#cc8844';
+    const dev = (d.out && d.out.length) ? d.out[0] : null;
+    statusEl.textContent = dev ? ('USB device: '+(dev.name||'Liquid Router'))
+                               : 'No USB device — plug in the Router (FTDI PID 0x6015)';
+    statusEl.style.color = dev ? '#44cc44' : '#cc8844';
   }
 }
 
-async function connectMidi(){
+async function connectUSB(){
   document.getElementById('conn-lbl').textContent='connecting…';
   const r=await fetch('/api/connect',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).then(r=>r.json());
@@ -2039,7 +2053,7 @@ async function setSlotSpill(loopNum, value){
   // Update the loop def and immediately transmit it so the device stays
   // in sync — this is the same behaviour as editing Spill in the Loops panel.
   if(!midiOK){
-    alert('Connect MIDI first — open Settings → Connect.');
+    alert('Connect to the Router first — click Connect.');
     renderLoopGroups();  // revert the UI change
     return;
   }
@@ -2121,7 +2135,7 @@ async function loadTies(){
 }
 
 async function saveTies(){
-  if(!midiOK){ alert('Connect MIDI first.'); return; }
+  if(!midiOK){ alert('Connect to the Router first.'); return; }
   const body = {
     ties: {
       front_rear: document.getElementById('tie-front_rear').value === '1',
@@ -2213,7 +2227,7 @@ function renderDevice(){
 }
 
 async function saveLoopDef(idx){
-  if(!midiOK){alert('Connect MIDI first — open Settings → Connect.');return;}
+  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
   const body = {
     idx: idx,
     full_name: document.getElementById('ld-name-'+idx).value,
@@ -2446,7 +2460,7 @@ window.addEventListener('beforeunload', (e)=>{
 });
 
 async function sendPreset(){
-  if(!midiOK){alert('Connect MIDI first — click Settings tab');return;}
+  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
   // Capture latest inputs
   pstate.name_full = document.getElementById('pp-name').value;
   pstate.name_nick = document.getElementById('pp-nick').value;
@@ -2479,9 +2493,6 @@ async function sendPreset(){
     showBanner('✗ Send failed: '+err, '#cc4444', 6000);
   }
   refreshLog();
-}
-async function getFromDevice(){
-  alert('Trigger from LR front panel:\nMenu → Utility → Full MIDI Dump\n\nData arrives automatically via MIDI IN.');
 }
 
 // ── JSON save/load ────────────────────────────────────────────────────────────
@@ -2569,7 +2580,7 @@ async function onSYXFile(input){
 async function restoreAll(){
   const s=await fetch('/api/summary').then(r=>r.json());
   if(!s.total){alert('Load a .syx file first');return;}
-  if(!midiOK){alert('Connect MIDI first — click the Settings tab.');return;}
+  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
   // ~150ms/message × 440 messages ≈ 66 seconds. Warn the user.
   const seconds = Math.ceil(s.total * 0.15);
   if(!confirm(`Send all ${s.total} messages to device?\n`
@@ -2651,6 +2662,6 @@ init();
 </html>'''
 
 if __name__=='__main__':
-    log('info',f"FAMC Liquid Router A-16 — USB Direct Editor (read-only) — {platform.system()}")
+    log('info',f"FAMC Liquid Router A-16 — USB Direct Editor (read/write) — {platform.system()}")
     log('info','Open http://localhost:5005')
     socketio.run(app,host='0.0.0.0',port=5005,debug=False,allow_unsafe_werkzeug=True)

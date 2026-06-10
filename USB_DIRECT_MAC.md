@@ -101,6 +101,27 @@ On handshake the device replies `F0 05 00 7A …F7` and the front panel shows
 **"Editor Mode [sel] to exit"**. After the get-commands it streams all presets in
 62-byte FTDI read packets (62 data + 2 status per 64-byte USB frame).
 
+### Writing (SOLVED 2026-06-10)
+
+The write packet is **transport-agnostic**: the device accepts its own **512-byte preset
+packet** — `F0 00 00 7A 00 0A 01 00 <sub> 0F 0A …F7`, exactly what the old DIN MIDI editor
+sent — **over the USB serial link**, provided you first send the C9 handshake (Editor Mode)
+at 230400 baud. The device **ACKs each write with `F0 09 F7`**.
+
+```
+1. open @230400, DTR+RTS,  send  F0 00 00 7A 0F 0F C9 00 00 00 00 F7   (handshake)
+2. send the 512-byte preset packet  F0 00 00 7A 00 0A 01 00 <sub> 0F 0A … F7
+3. device replies  F0 09 F7  (ACK)
+```
+
+An earlier "USB write doesn't work" conclusion was wrong — it used the 31250 MIDI baud and
+skipped the handshake. Build the packet with `splice_preset()` (start from the preset's real
+512-byte bytes, splice edits in place — never reconstruct from decoded fields). Proven by
+`scripts/lr_usb_write.py` (identity / name / single-field / restore, all read-back-verified)
+and wired into the editor's `tx()`. Loop *groups* are not written from the editor: the DIN
+loop-group-2 region (`0x9A`+32) overlaps the gain region (`0xB8`), so the device keeps its
+own loop bytes.
+
 **Note on framing:** because data bytes can be `0xF7`, records are **length-based**,
 not `F7`-delimited. A v6 dump is a ~41-byte header (the F0..F7 handshake/status
 messages) followed by **256 fixed 250-byte preset records**.

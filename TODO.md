@@ -36,23 +36,25 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       **LCD-confirmed**, only name bytes changed. Stage 3 ch3 trim=7 → one byte changed.
       Stage 4 restore → #250 back to factory default. All surgical, all verified.
 - [x] Write-base packets come from a DIN dump (`lr_din_phase1.syx`, 256×512B).
-- [ ] **Stage 5 — wire into the editor (next):** replace `tx()` [app.py:507] with a
-      `usb_tx()` that opens the serial port, handshakes, sends the packet, reads the ACK.
-      All write endpoints funnel through `tx()`, so this is one chokepoint. Then un-grey
-      Save/Send and drop the read-only banner.
-- [ ] **Write-base sourcing for the editor:** `dump_map` from the USB read has no 512-byte
-      `'raw'`. Either (a) load a DIN reference dump for base packets, or (b) build a
-      v6→DIN 512-byte transcoder (splice live v6 fields into a per-index DIN template).
-- [ ] Scratch presets to tidy later (front panel or via writes): #256 (trim/gain),
-      #255 (Loop #005). #250 is already restored clean.
+- [x] **Stage 5 — wired into the editor (2026-06-10).** `tx()` now opens the serial port,
+      handshakes, sends the packet, reads the ACK (`_usb_open` + `tx(data, ser, …)` under a
+      `_usb_lock`). All write endpoints funnel through it. Send to LR / Sync All work over USB.
+- [x] **Write-base sourcing:** Connect loads the DIN reference (`lr_din_phase1.syx` — a real
+      dump of this device) → `dump_raw`/`dump_msgs`/`dump_map['raw']`/`loopdefs`/ties, then
+      overlays live v6 preset state. Offline round-trip verified for name/trim/gains/amps/
+      routing. **Loop groups excluded from preset writes** (DIN loop-g2 `0x9A`+32 overlaps
+      gains `0xB8`; loops are UI-read-only — device keeps its own).
+- [ ] **Untested-over-USB write types** (wired, smoke-tested as we go): global ties (cmd-0E)
+      and loop-def writes aren't v6-readable, so they're verified by ACK + on-device check
+      only. Restore-All streams all originals on one handshake (best-effort ACK) — destructive.
+- [ ] Scratch presets to tidy later: #256 (trim/gain), #255 (Loop #005). #250 restored clean.
 
-## 4. USB editor UI polish
-- [ ] Remove/hide the leftover MIDI UI: file **Browse .syx**, **Receive from LR**, and
-      the MIDI port dropdowns in Settings (USB connect needs none of them).
-- [ ] Relabel header/title to "USB Direct"; update the `app.py` top docstring (still
-      reads "v11" with DIN notes).
-- [ ] Label **loops** and **amps** panels as "not yet available over USB" until mapped.
-- [ ] Clear read-only banner while in Phase 2.
+## 4. USB editor UI polish — DONE (2026-06-10)
+- [x] Removed the leftover MIDI UI: MIDI port dropdowns + "Refresh Ports", "Get from LR",
+      MIDI-interface help. Renamed `connectMidi`→`connectUSB`, alerts → "Connect to the Router".
+- [x] Title/docstring → "USB Direct (read/write)", port 5005; dropped the read-only banner.
+- [x] Removed all dead MIDI Python (rtmidi, `midi_out/in`, `list_ports`/`open_*`/`_rx_cb`).
+- [ ] (minor) loop-group slots still labelled read-only in the UI — fine; not written.
 
 ## 5. Housekeeping
 - [ ] Decide whether to **prune the USB files from the old repo**

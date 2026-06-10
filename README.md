@@ -18,10 +18,15 @@ project reverse-engineered the device's USB protocol and rebuilt the editor arou
 |---|---|
 | EEPROM PID trick → native serial port | ✅ done |
 | USB protocol reverse-engineered (230400 baud) | ✅ done |
-| **Phase 2 — read-only editor** (connect, pull, render presets) | ✅ working |
-| Phase 3 — write path (save presets over USB) | ⬜ next ([TODO.md](TODO.md)) |
-| v6 fields: name, nick, mode, routing, trims, gains | ✅ decoded |
-| v6 fields: amps, loop-groups | ⬜ partial / TODO |
+| Read editor (connect, pull, render presets) | ✅ working |
+| v6 fields: name, nick, mode, routing, trims, gains, amps, loop-groups | ✅ all decoded |
+| **Write path — save presets over USB** | ✅ working ([Send to LR]) |
+
+**Read *and* write over one USB cable.** Edits to a preset's name, routing, mode, trims,
+gains and amp switches are sent back to the device (it ACKs each write). Loop *groups* are
+shown read-only for now (they're preserved untouched on write). The write packet is the
+device's own 512-byte preset packet — identical to what the old DIN editor sent, just over
+the USB serial link after the handshake.
 
 ## How it works (the short version)
 
@@ -33,7 +38,9 @@ project reverse-engineered the device's USB protocol and rebuilt the editor arou
    (not the 31250 MIDI rate). A handshake puts it into Editor Mode; get-commands stream
    all 256 presets back as fixed 250-byte records.
 3. **The editor.** `app.py` is a Flask app: connect → handshake → pull dump → decode →
-   render. Full protocol + field map in **[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
+   render → edit → **send back** (the device ACKs `f0 09 f7`). The write base is a real
+   DIN dump of this device (`scripts/ARTIFACTS/lr_din_phase1.syx`) with live preset state
+   overlaid. Full protocol + field map in **[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
 
 ## One-time device setup (EEPROM PID)
 
@@ -65,8 +72,9 @@ python app.py           # serves on http://localhost:5005
 ```
 
 Then in the browser: click **Connect** — the device switches to "Editor Mode" and the
-editor fills with your presets. **Read-only for now** (Phase 2): you can browse names,
-routing, modes, trims, and gains; saving is disabled until Phase 3.
+editor fills with your live presets. Edit a preset's name, routing, mode, trims, gains or
+amp switches and click **Send to LR** to write it back over USB. If a connect returns
+nothing, press **[sel]** on the device to return to its normal preset screen and retry.
 
 ## Layout
 
@@ -81,6 +89,9 @@ routing, modes, trims, and gains; saving is disabled until Phase 3.
 
 ## Safety notes
 
-- The editor is **read-only**; it never writes to the device (Phase 2).
+- **Writes** go only to the preset you Send (the packet's header carries the target index).
+  Start from a scratch preset if experimenting; full DIN + v6 backups live in
+  `scripts/ARTIFACTS/`. **Sync All to LR** is destructive — it rewrites every preset.
+- Loop *groups* are not written (read-only in the UI); the device keeps its own.
 - The EEPROM change is reversible and backed up.
 - Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.
