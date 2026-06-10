@@ -92,6 +92,28 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
 - [x] **Removed the Raw SysEx card** from Settings (+ its unused `sendRaw` JS) — no longer
       required. The `/api/send_raw` route stays as a harmless debug endpoint.
 
+## 4c. Hardening + commercial roadmap (a16improve review, 2026-06-10) — DONE
+External review (`~/Downloads/a16improve/`) → implemented in phases, all verified:
+- [x] **P0 security:** localhost bind (`FAMC_HOST` opt-out), CORS allow-list, Origin/Host guard +
+      per-process CSRF token on every state-changing POST, `/api/send_raw` gated behind `--debug`,
+      Socket.IO vendored (offline). `verify_security.sh` 6/6.
+- [x] **P1 reliability:** native `confirm`/`alert` → in-page `uiConfirm`/`uiToast`; dirty ● is now
+      a true `current!=pristine` signal (fixes false/stuck dots); status badge driven by a single
+      server `conn_state` (GET `/api/state` + socket emit) — matches reality on load + cable pull.
+- [x] **P2 UX:** risk-based toolbar colours (red=destructive, green=Send/Connect, neutral=nav),
+      256-row preset **search/filter**, **keyboard shortcuts**, ⚡LIVE pill + first-change confirm on
+      wiring ties, trim/gain capability legends + trim scale labels (kept device-matching behaviour).
+- [x] **§4 commercial:** cross-platform `usb_find_port` (mac/Linux/Windows-FTDI-VID); `LICENSE`
+      (MIT + third-party/hardware-risk notice) + one-time in-app risk banner; `tests/` protocol
+      round-trip unit tests (15, green); `scripts/eeprom_setup.py` guided wizard (backup/verify/
+      revert, dry-run default); `packaging/famc_editor.spec` + browser auto-open.
+- [ ] **§4 partial — needs the user / other OS:** verify Windows/Linux port discovery + EEPROM
+      step on real hardware; build + **sign/notarize** the PyInstaller app per-OS; run `eeprom_setup`
+      against a live device (only exercised dry-run here).
+- [ ] **§4.4 Web Serial — consciously DEFERRED.** A zero-backend Chrome Web Serial rewrite would
+      reimplement the whole protocol in JS and contradicts the backend we just hardened. It's the
+      long-term "no install, no server, P0 evaporates" path, but a separate project — not this pass.
+
 ## 5. Housekeeping
 - [x] **Old repo pruned (non-destructively) 2026-06-10.** Chose to keep the `usb-midi`
       branch as a research archive and add a pointer instead of deleting it. Both `main`

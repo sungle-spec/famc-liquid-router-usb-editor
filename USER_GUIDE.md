@@ -180,9 +180,13 @@ ever do this once. Full details (and how to revert) are in
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python app.py            # serves on http://localhost:5005
+python app.py            # serves on http://localhost:5005 (and opens your browser)
 ```
-Open **http://localhost:5005** in a browser.
+It opens **http://localhost:5005** automatically. The editor is **localhost-only** (it can write
+to your hardware, so it deliberately isn't reachable from the rest of the network) and works fully
+**offline** — no internet needed next to the rack. The one-time EEPROM step (Step 1) can also be
+done with the guided helper `python scripts/eeprom_setup.py setup --write` (auto-backs-up and
+verifies first; dry-run without `--write`).
 
 ### Step 3 — connect
 
@@ -210,10 +214,20 @@ current Mode.
 
 ### Preset rail (left, vertical)
 A scrolling vertical list of all 256 presets down the left side, with a sticky **PRESETS
-(256)** header. Click any row to load that preset into every panel. The active preset is
-highlighted green and the list auto-scrolls to keep it in view. A **yellow ● dot** on a row
-means you have unsaved edits for that preset — they're stashed locally and survive clicking
-away and back.
+(256)** header and a **filter box** — type a number, full name or nick to narrow the list
+(Enter on a number jumps straight to it; Esc clears). Click any row to load that preset into
+every panel. The active preset is highlighted green and the list auto-scrolls to keep it in
+view. A **yellow ● dot** on a row means that preset has edits that differ from the device —
+the dot appears only on a real change and clears when you Revert, Send, or edit back to the
+original value.
+
+### Keyboard shortcuts
+- **↑ / ↓** (or `[` / `]`) — previous / next preset
+- **/** — focus the preset filter box
+- **⌘/Ctrl + S** — save editor state to JSON
+- **⌘/Ctrl + Enter** — Send the current preset (with a confirm)
+
+Shortcuts are ignored while you're typing in a field.
 
 ### Sidebar (icons, far left)
 Switches between panels:

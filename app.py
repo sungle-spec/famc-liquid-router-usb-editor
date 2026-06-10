@@ -43,6 +43,10 @@ import os, sys, time, platform, threading, secrets
 from functools import wraps
 from collections import defaultdict
 from flask import Flask, jsonify, request, render_template_string, abort, send_file
+
+# Resource base — works both from source and inside a PyInstaller one-file build
+# (bundled data lands under sys._MEIPASS). Use APP_DIR for any bundled asset.
+APP_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 from flask_socketio import SocketIO
 
 # ── Routing protocol ───────────────────────────────────────────────────────────
@@ -542,13 +546,39 @@ _MODE_MAP = {0: 'loop', 1: 'route', 2: 'fade', 3: 'hard'}
 # gives decoded preset fields but no 512-byte write packet (and nothing for
 # global ties / loop-defs). This reference supplies the write-base packets,
 # ties and loop-defs; live v6 preset state is overlaid on top at connect time.
-DIN_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             'scripts', 'ARTIFACTS', 'lr_din_phase1.syx')
+DIN_REFERENCE = os.path.join(APP_DIR, 'scripts', 'ARTIFACTS', 'lr_din_phase1.syx')
+
+FTDI_VID = 0x0403            # the Router's FTDI FT231X (custom PID rewritten to 0x6015)
 
 def usb_find_port():
+    """Find the Router's serial port across platforms. macOS exposes it as
+    /dev/cu.usbserial-*, Linux as /dev/ttyUSB*, Windows as a COM port — on Windows
+    (and as a fallback elsewhere) we match the FTDI vendor id via pyserial's
+    list_ports so we don't grab an unrelated adapter. Returns a port string or None."""
     import glob
-    g = glob.glob('/dev/cu.usbserial-*')
-    return g[0] if g else None
+    system = platform.system()
+    if system == 'Darwin':
+        g = sorted(glob.glob('/dev/cu.usbserial-*'))
+        if g:
+            return g[0]
+    elif system == 'Linux':
+        g = sorted(glob.glob('/dev/ttyUSB*'))
+        if g:
+            return g[0]
+    # Windows, or a fallback when the glob found nothing: enumerate by FTDI VID.
+    try:
+        from serial.tools import list_ports
+        cands = []
+        for p in list_ports.comports():
+            vid = getattr(p, 'vid', None)
+            desc = ((p.description or '') + ' ' + (p.device or '')).lower()
+            if vid == FTDI_VID or 'usbserial' in desc or 'ftdi' in desc or 'ft231' in desc:
+                cands.append(p.device)
+        if cands:
+            return sorted(cands)[0]
+    except Exception:
+        pass
+    return None
 
 def usb_pull_dump():
     """Handshake + pull a full v6 dump. Returns (raw_bytes, port_name)."""
@@ -817,7 +847,7 @@ def index(): return render_template_string(HTML)
 @app.route('/vendor/<path:fname>')
 def vendor_file(fname):
     """Serve vendored client assets (e.g. socket.io) locally — no CDN needed."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor', fname)
+    path = os.path.join(APP_DIR, 'vendor', fname)
     if not os.path.isfile(path):
         abort(404)
     return send_file(path, mimetype='application/javascript')
@@ -1560,6 +1590,15 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 </head>
 <body>
 
+<div id="risk-banner" style="display:none;background:#3a1c0a;border-bottom:1px solid #7c2d12;
+  color:#fed7aa;font-size:11px;padding:7px 12px;display:none;align-items:center;gap:10px">
+  <span>⚠ <b>Use at your own risk.</b> This editor writes to your hardware — it can overwrite
+  presets, and the one-time EEPROM step can disable the device's USB port if interrupted.
+  Back up before use. No warranty (see LICENSE).</span>
+  <button onclick="dismissRisk()" style="margin-left:auto;background:#7c2d12;color:#fed7aa;
+    border:1px solid #9a3412;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:11px">Got it</button>
+</div>
+
 <div class="hdr">
   <div class="hdr-title">LR Series Editor — FAMC Liquid Router A-16</div>
   <div id="banner" style="display:none;flex:1;text-align:right;padding-right:10px;
@@ -2138,6 +2177,7 @@ async function init() {
   await refreshConnState();     // badge reflects real server state on load (T03)
   await loadPreset();
   installShortcuts();
+  showRiskBannerIfNeeded();
   setInterval(refreshLog, 6000);
   setInterval(refreshConnState, 5000);   // keep badge honest (e.g. cable pulled)
 }
@@ -2226,6 +2266,16 @@ function presetSearchKey(e){
   }
 }
 function focusPresetSearch(){ const b=document.getElementById('preset-search'); if(b){ b.focus(); b.select(); } }
+
+// One-time hardware-risk disclaimer (dismissed state persists in localStorage).
+function showRiskBannerIfNeeded(){
+  try{ if(localStorage.getItem('famc_risk_ack')==='1') return; }catch(e){}
+  const el=document.getElementById('risk-banner'); if(el) el.style.display='flex';
+}
+function dismissRisk(){
+  try{ localStorage.setItem('famc_risk_ack','1'); }catch(e){}
+  const el=document.getElementById('risk-banner'); if(el) el.style.display='none';
+}
 
 // ── Keyboard shortcuts (ignored while typing in a field) ───────────────────────
 function installShortcuts(){

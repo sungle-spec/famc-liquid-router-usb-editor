@@ -80,10 +80,39 @@ editor fills with your live presets. Edit a preset's name, routing, mode, trims,
 amp switches and click **Send to LR** to write it back over USB. If a connect returns
 nothing, press **[sel]** on the device to return to its normal preset screen and retry.
 
-The 256 presets list down a **vertical rail** on the left (auto-scrolls to the selected one).
-**Reset Preset** stages the current preset back to factory defaults for review before you Send.
-In the **Loops** panel a **Live ⇄ Capture-time** toggle flips the loop-definition and wiring-tie
-display between the live device read and the bundled capture-time reference.
+The 256 presets list down a **vertical rail** on the left with a **type-to-filter** box (number /
+name / nick) and **keyboard shortcuts** (↑/↓ or `[`/`]` to step presets, `/` to search, ⌘/Ctrl+S
+to save JSON, ⌘/Ctrl+Enter to Send). **Reset Preset** stages the current preset back to factory
+defaults for review before you Send. In the **Loops** panel a **Live ⇄ Capture-time** toggle flips
+the loop-definition and wiring-tie display between the live device read and the bundled reference.
+
+### EEPROM setup helper
+
+Instead of the raw snippet above, a guided, idempotent wizard does the PID change with
+auto-backup + read-back verification and a revert path (dry-run by default):
+
+```bash
+python scripts/eeprom_setup.py status            # show current PID
+python scripts/eeprom_setup.py setup --write     # back up + verify, then write 0x6015
+python scripts/eeprom_setup.py revert --from scripts/ARTIFACTS/eeprom_backup_87c1.bin --write
+```
+
+## Security & offline
+
+The editor is an **unauthenticated local tool that writes to your hardware**, so it binds
+**`127.0.0.1` only** (override with `FAMC_HOST=0.0.0.0` if you really mean to). Socket.IO CORS is
+restricted to the local origins, every state-changing request needs a per-session **CSRF token**
++ a local-origin check, and `/api/send_raw` is disabled unless you launch with `--debug`. The
+Socket.IO client is **vendored** (served from `/vendor/`), so the app works fully **offline** next
+to a rack. `app_patches`-style verification: `bash` the reviewer's `verify_security.sh`.
+
+## Cross-platform & packaging
+
+Port discovery covers macOS (`/dev/cu.usbserial-*`), Linux (`/dev/ttyUSB*`) and Windows (FTDI VID
+via `pyserial`). A PyInstaller spec (`packaging/famc_editor.spec`) bundles everything into a
+no-terminal app that auto-opens the browser (`pip install pyinstaller && pyinstaller
+packaging/famc_editor.spec`); signing + per-OS testing are the remaining manual steps. Protocol
+round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
 
 ## Layout
 
@@ -92,6 +121,11 @@ display between the live device read and the bundled capture-time reference.
 | `app.py` | the USB Direct editor (Flask, port 5005, self-contained) |
 | `USER_GUIDE.md` | **comprehensive user manual** — concepts, setup, UI tour, worked examples, troubleshooting |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
+| `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
+| `tests/` | protocol round-trip unit tests (`pytest`) |
+| `packaging/` | PyInstaller spec for a standalone app |
+| `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
+| `vendor/` | bundled Socket.IO client (offline) |
 | `FORUM_POST.md` | shareable write-up: running the LF+ Editor natively on Apple Silicon |
 | `TODO.md` | detailed next-steps |
 | `scripts/` | the reverse-engineering + diagnostic tools (`lr_v6.py`, `lr_usb.py`, `lf_interpose.c`, `capture_din.py`, …) |
@@ -106,5 +140,9 @@ display between the live device read and the bundled capture-time reference.
 - Global ties and loop *definitions* are read **live** from the device (get-commands
   `0x08` and `0x0B`, separate from the v6 preset stream) and write back through the same
   packet path — both round-trip-verified on hardware.
-- The EEPROM change is reversible and backed up.
+- The EEPROM change is reversible and backed up — but **interrupting the EEPROM write can
+  disable the device's USB interface.** Use `scripts/eeprom_setup.py` (auto-backup + verify).
+- **Use at your own risk — no warranty.** This tool overwrites presets and rewrites an EEPROM;
+  see [LICENSE](LICENSE) for the full disclaimer and the third-party-artifact note (FAMC firmware
+  and the captured reference dumps are reference-only, not for redistribution in a paid product).
 - Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.

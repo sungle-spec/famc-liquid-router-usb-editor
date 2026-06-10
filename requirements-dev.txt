@@ -1,0 +1,4 @@
+# Dev/test dependencies (on top of requirements.txt)
+pytest>=7.0
+# Packaging (optional, for building a standalone app — see packaging/)
+pyinstaller>=6.0
