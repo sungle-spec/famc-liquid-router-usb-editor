@@ -41,12 +41,17 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       `_usb_lock`). All write endpoints funnel through it. Send to LR / Sync All work over USB.
 - [x] **Write-base sourcing:** Connect loads the DIN reference (`lr_din_phase1.syx` — a real
       dump of this device) → `dump_raw`/`dump_msgs`/`dump_map['raw']`/`loopdefs`/ties, then
-      overlays live v6 preset state. Offline round-trip verified for name/trim/gains/amps/
-      routing. **Loop groups excluded from preset writes** (DIN loop-g2 `0x9A`+32 overlaps
-      gains `0xB8`; loops are UI-read-only — device keeps its own).
-- [ ] **Untested-over-USB write types** (wired, smoke-tested as we go): global ties (cmd-0E)
-      and loop-def writes aren't v6-readable, so they're verified by ACK + on-device check
-      only. Restore-All streams all originals on one handshake (best-effort ACK) — destructive.
+      overlays live v6 preset state.
+- [x] **Loop writes + amp force-off fixed (2026-06-10), hardware-verified via the UI.** RE'd
+      two encoder bugs in the cloned DIN editor: (a) `GAIN_FILE_OFF` `0xB8`→`0xBA` (off by 2,
+      overlapped loop-g2); (b) loop slot even byte = the v6 byte `(init<<7)|loop_ref`, odd byte
+      ignored; (c) amps are bitmaps — on-map `0x141`, off-map `0x142`, not per-amp value bytes.
+      name/trim/gains/amps/loops/routing all write surgically and read back correct.
+- [ ] **Untested-over-USB write types**: global ties (cmd-0E) and loop-def writes aren't
+      v6-readable, so verify by ACK + on-device check only. Restore-All streams all originals
+      on one handshake (best-effort ACK) — destructive.
+- [ ] Minor: gain **ch1** boundary glitch (unused on the A-16 — gains apply ch7–14); name
+      input can desync after a reconnect (unintended name write) — small frontend fix.
 - [ ] Scratch presets to tidy later: #256 (trim/gain), #255 (Loop #005). #250 restored clean.
 
 ## 4. USB editor UI polish — DONE (2026-06-10)
@@ -54,7 +59,7 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       MIDI-interface help. Renamed `connectMidi`→`connectUSB`, alerts → "Connect to the Router".
 - [x] Title/docstring → "USB Direct (read/write)", port 5005; dropped the read-only banner.
 - [x] Removed all dead MIDI Python (rtmidi, `midi_out/in`, `list_ports`/`open_*`/`_rx_cb`).
-- [ ] (minor) loop-group slots still labelled read-only in the UI — fine; not written.
+- [x] Loop-group slots are now editable + written (RE'd 2026-06-10).
 
 ## 5. Housekeeping
 - [ ] Decide whether to **prune the USB files from the old repo**

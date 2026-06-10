@@ -23,8 +23,8 @@ project reverse-engineered the device's USB protocol and rebuilt the editor arou
 | **Write path — save presets over USB** | ✅ working ([Send to LR]) |
 
 **Read *and* write over one USB cable.** Edits to a preset's name, routing, mode, trims,
-gains and amp switches are sent back to the device (it ACKs each write). Loop *groups* are
-shown read-only for now (they're preserved untouched on write). The write packet is the
+gains, amp switches and **loop sequences** are sent back to the device (it ACKs each write),
+each one surgical — only the fields you changed. The write packet is the
 device's own 512-byte preset packet — identical to what the old DIN editor sent, just over
 the USB serial link after the handshake.
 

@@ -23,7 +23,8 @@ CONFIRMED PROTOCOL (the 512-byte write packet):
     +0xC5          Mode flag (0x0F = Loop Switch, 0x07 = Mix/Route) -- shares
                     byte with gain ch7 high nibble; treat carefully.
     +0xFD..+0x11C  Trim ch1..ch16 (32 bytes, (hi,lo) order, values 0..33)
-    +0x140..+0x147 Amp switches 1..4 (8 bytes, (hi,lo) order, values 0/1/2)
+    +0x141 / +0x142  Amp switches: on-bitmap / off-bitmap, bit (amp-1).
+                    Both clear = Do Nothing. (NOT per-amp value bytes.)
     +0x1FE..+0x1FF  00 F7 trailer
 
   NIBBLE ORDERS DIFFER ACROSS REGIONS:
@@ -93,7 +94,13 @@ def nibble_enc(b):
 NAME_FULL_OFF, NAME_FULL_LEN = 0x0B, 14   # full name: 14 chars = 28 bytes
 NAME_NICK_OFF, NAME_NICK_LEN = 0x27, 8    # nick:      8 chars  = 16 bytes
 TRIM_OFF, TRIM_N = 0xFD, 16               # 16 channels × 2 bytes each
-AMP_OFF,  AMP_N  = 0x140, 4               # 4 switches × 2 bytes each
+AMP_N = 4                                # 4 amp/control switches
+# Amp state is two bitmap bytes (RE'd 2026-06-10 via USB write→v6 read-back):
+#   AMP_ON_OFF  (0x141): bit (amp-1) set = Force ON   -> v6 byte155 hi nibble
+#   AMP_OFF_OFF (0x142): bit (amp-1) set = Force OFF  -> v6 byte155 lo nibble
+# neither set = Do Nothing. (The old per-amp 2-byte encode_hilo at 0x140 was wrong.)
+AMP_ON_OFF  = 0x141
+AMP_OFF_OFF = 0x142
 MODE_OFF = 0xC5                           # single byte (hi nibble); shares with gain ch7
 GAIN_FILE_OFF = 0xBA                      # 16 channels × 2 bytes each, (lo,hi).
                                          # WAS 0xB8 (off by 2) — that overlapped
@@ -196,7 +203,10 @@ def decode_trims(raw):
     return [decode_hilo_byte(raw, TRIM_OFF + i*2) for i in range(TRIM_N)]
 
 def decode_amps(raw):
-    return [decode_hilo_byte(raw, AMP_OFF + i*2) for i in range(AMP_N)]
+    on_map  = raw[AMP_ON_OFF]  if len(raw) > AMP_ON_OFF  else 0
+    off_map = raw[AMP_OFF_OFF] if len(raw) > AMP_OFF_OFF else 0
+    return [1 if (on_map >> i) & 1 else 2 if (off_map >> i) & 1 else 0
+            for i in range(AMP_N)]   # 0=Do Nothing, 1=Force ON, 2=Force OFF
 
 def decode_gains(raw):
     return [decode_lohi_byte(raw, GAIN_FILE_OFF + i*2) for i in range(16)]
@@ -333,10 +343,13 @@ def splice_preset(raw, updates):
             out[TRIM_OFF + i*2:TRIM_OFF + i*2 + 2] = encode_hilo_byte(v)
 
     if updates.get('amps'):
+        # Two bitmap bytes: on-map at 0x141, off-map at 0x142, bit (amp-1).
+        on_map = off_map = 0
         for i, v in enumerate(updates['amps'][:AMP_N]):
-            if v is None: continue
-            v = max(0, min(15, int(v)))
-            out[AMP_OFF + i*2:AMP_OFF + i*2 + 2] = encode_hilo_byte(v)
+            if v == 1:   on_map  |= (1 << i)   # Force ON
+            elif v == 2: off_map |= (1 << i)   # Force OFF
+        out[AMP_ON_OFF]  = on_map
+        out[AMP_OFF_OFF] = off_map
 
     if updates.get('gains'):
         # Gains use (lo, hi) ordering at +0xB8
@@ -392,7 +405,7 @@ def parse_msg(data):
             'name_full': decode_hilo_string(raw, NAME_FULL_OFF, NAME_FULL_LEN) if len(raw)>=NAME_FULL_OFF+NAME_FULL_LEN*2 else '',
             'name_nick': decode_hilo_string(raw, NAME_NICK_OFF, NAME_NICK_LEN) if len(raw)>=NAME_NICK_OFF+NAME_NICK_LEN*2 else '',
             'trim':  decode_trims(raw)  if len(raw)>TRIM_OFF+TRIM_N*2 else [0]*16,
-            'amps':  decode_amps(raw)   if len(raw)>AMP_OFF+AMP_N*2 else [0]*4,
+            'amps':  decode_amps(raw)   if len(raw)>AMP_OFF_OFF else [0]*4,
             'gains': decode_gains(raw)  if len(raw)>GAIN_FILE_OFF+32 else [112]*16,
             'mode':  decode_mode(raw)   if len(raw)>MODE_OFF else 'loop',
             'loop_g1': decode_loop_group(raw, LOOP_G1_OFF)

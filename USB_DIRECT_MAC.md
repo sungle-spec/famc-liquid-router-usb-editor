@@ -139,9 +139,20 @@ the same device state (`scripts/lr_v6.py` decodes it; validated 256/256 vs DIN):
 | routing | 23–54 | 32-byte bitmap: input *i* row at `23+(i-1)*2`, output *j* = bit `(j-1)` | ✅ validated 256/256 |
 | gains | 87–102 | 16 bytes, direct 0–127 (default 0x7F) | ✅ confirmed (ch7=104) |
 | trims | 121–136 | 16 bytes, direct (ch1–2 unused on the A-16; trim applies ch3–16) | ✅ confirmed (ch3=10) |
-| amps | 155 | 4 switches, bit-packed | located; encoding TBD (DIN decoder also unreliable here) |
-| loop-groups | 103–120 / 137–249 region | — | TODO (needs a loop assignment to diff) |
-| `0x80` block | 55–70 | 16 bytes, default 0x80 | unknown (likely a per-channel CC/level field) |
+| amps | 155 | hi nibble = Force-ON bitmap, lo nibble = Force-OFF bitmap, bit (amp-1) | ✅ validated (on/off/on/off = 0x5a) |
+| loop group 1 | 55–70 | 16 slots × 1 byte: `(init<<7) \| loop_ref` (0=empty, 1–30=Loop #NNN) | ✅ validated (Loop#005 on=0x85/off=0x05) |
+| loop group 2 | 71–86 | 16 slots × 1 byte, same encoding | ✅ validated |
+
+### Write-only DIN-packet encoder fixes (RE'd 2026-06-10 via USB write→v6 read-back)
+
+The 512-byte DIN write packet (built by `splice_preset`) had two wrong field offsets
+inherited from the cloned MIDI editor; both fixed and hardware-verified:
+
+| Field | DIN write location | Encoding |
+|---|---|---|
+| gains | `0xBA`+i*2 (was `0xB8`, off by 2 — overlapped loop-g2) | (lo,hi) nibble pair |
+| loop g1 / g2 | `0x7A` / `0x9A`, 2 bytes/slot | **even byte = the v6 loop byte** `(init<<7)\|loop_ref`; odd byte ignored by the device |
+| amps | on-map `0x141`, off-map `0x142` (was per-amp `encode_hilo` at `0x140`) | bit (amp-1); v6 byte155 = `(0x141&0xF)<<4 \| (0x142&0xF)` |
 
 The v6 format is *cleaner* than DIN (plain bytes, no nibble packing) — notably its
 gains are **more reliable** than DIN's (the editor's DIN gain decoder has a
