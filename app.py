@@ -424,6 +424,10 @@ dump_msgs = []
 dump_map  = {}          # preset_index → msg  (type 0x0A only)
 dump_raw  = b''         # full loaded file bytes (used for loop-def access)
 loopdefs  = []          # list of 30 loop-def dicts (from decode_loopdef)
+# Loop-def / tie source toggle (set at connect; see usb_load / apply_aux_source).
+_din_pristine = b''     # dump_raw BEFORE the live aux overlay (= capture-time reference)
+_live_aux     = None    # (live_loopdefs, live_ties) decoded from cmd 0x08/0x0B, or None
+aux_source    = 'live'  # 'live' | 'reference' — which one is currently overlaid
 log_msgs  = []
 PRESET_NAMES = [f'Preset {i+1}' for i in range(256)]
 CHAN_NAMES   = ['GTR IN'] + [f'Return {i}' for i in range(2,17)]
@@ -693,31 +697,50 @@ def usb_load():
                          'schema': 5, 'usb': True,
                          'raw': din_base.get(idx)}
         PRESET_NAMES[idx] = p['name']
-    # 4) overlay LIVE loop-defs (cmd 0x08) + global ties (cmd 0x0B) onto the DIN
-    #    write-base, exactly as presets are overlaid: dump_raw stays the 512/132-
-    #    byte write reference, but its loop-def + tie fields now reflect the
-    #    device. Non-fatal — if the aux read fails we keep the DIN reference.
-    global dump_raw, loopdefs
+    # 4) pull LIVE loop-defs (cmd 0x08) + global ties (cmd 0x0B) and stash both the
+    #    capture-time reference (the DIN dump as loaded) and the live values, then
+    #    overlay the live ones (default). The Loops-panel toggle flips between them
+    #    via apply_aux_source() without re-pulling from USB. Non-fatal: if the aux
+    #    read fails we keep the DIN reference and force 'reference' source.
+    global _din_pristine, _live_aux, aux_source
+    _din_pristine = bytes(dump_raw)
+    _live_aux = None
     try:
         ld_raw, gb_raw = usb_pull_aux()
-        live_lds = decode_usb_loopdefs(ld_raw)
-        nr = bytes(dump_raw)
+        _live_aux = (decode_usb_loopdefs(ld_raw), decode_usb_ties(gb_raw))
+        apply_aux_source('live')
+        live_ties = _live_aux[1]
+        log('success', f'USB Direct: {len(_live_aux[0])} live loop-defs + ties '
+                       f'({"on" if live_ties and any(live_ties.values()) else "all default"})')
+    except Exception as e:
+        apply_aux_source('reference')
+        log('error', f'Live loop-def/tie read failed ({e}); using DIN reference for those')
+    log('success', f'USB Direct: {len(recs)} live presets from {port}')
+    return len(recs), port
+
+def apply_aux_source(source):
+    """Rebuild dump_raw + loopdefs from either the live device aux read or the
+    capture-time DIN reference. 'live' overlays the cmd 0x08/0x0B values onto the
+    pristine DIN dump (same logic connect uses); 'reference' uses the pristine DIN
+    dump as-is. Falls back to 'reference' if no live aux is available."""
+    global dump_raw, loopdefs, aux_source
+    if source == 'live' and _live_aux is not None:
+        live_lds, live_ties = _live_aux
+        nr = bytes(_din_pristine)
         for i, ld in enumerate(live_lds):
             nr, _ = splice_loopdef(nr, i, {
                 'full_name': ld['full_name'], 'nick_name': ld['nick_name'],
                 'spill': ld['spill'], 'channel': ld['channel']})
-        live_ties = decode_usb_ties(gb_raw)
         nr = bytearray(nr)
         if live_ties:
             apply_global_ties(nr, live_ties)
         dump_raw = bytes(nr)
-        loopdefs = decode_all_loopdefs(dump_raw)
-        log('success', f'USB Direct: {len(live_lds)} live loop-defs + ties '
-                       f'({"on" if live_ties and any(live_ties.values()) else "all default"})')
-    except Exception as e:
-        log('error', f'Live loop-def/tie read failed ({e}); using DIN reference for those')
-    log('success', f'USB Direct: {len(recs)} live presets from {port}')
-    return len(recs), port
+        aux_source = 'live'
+    else:
+        dump_raw = bytes(_din_pristine) if _din_pristine else dump_raw
+        aux_source = 'reference'
+    loopdefs = decode_all_loopdefs(dump_raw)
+    return aux_source
 
 # ── Flask ──────────────────────────────────────────────────────────────────────
 app=Flask(__name__); app.config['SECRET_KEY']='lrv10'
@@ -824,13 +847,26 @@ def api_write_preset():
 @app.route('/api/loopdefs')
 def api_loopdefs():
     """Return all 30 loop definitions currently in memory."""
-    return jsonify({'loopdefs': loopdefs, 'loaded': bool(dump_raw)})
+    return jsonify({'loopdefs': loopdefs, 'loaded': bool(dump_raw), 'source': aux_source})
+
+@app.route('/api/aux_source', methods=['GET','POST'])
+def api_aux_source():
+    """Flip the loop-def + tie display between the LIVE device read (cmd 0x08/0x0B,
+    pulled at connect) and the capture-time DIN reference. No USB re-pull — both
+    were captured at connect. GET just reports the current source + availability."""
+    if request.method == 'GET':
+        return jsonify({'source': aux_source, 'live_available': _live_aux is not None})
+    want = (request.json or {}).get('source', 'live')
+    src = apply_aux_source('live' if want == 'live' else 'reference')
+    return jsonify({'ok': True, 'source': src, 'live_available': _live_aux is not None,
+                    'loopdefs': loopdefs,
+                    'ties': decode_global_ties(dump_raw) if dump_raw else None})
 
 @app.route('/api/global_ties', methods=['GET','POST'])
 def api_global_ties():
     """GET returns current tie state. POST applies new state + transmits the
     containing cmd=0x0E record (512 bytes) to the device."""
-    global dump_raw
+    global dump_raw, _live_aux
     if request.method == 'GET':
         return jsonify({'ties': decode_global_ties(dump_raw) if dump_raw else None,
                         'loaded': bool(dump_raw)})
@@ -847,6 +883,9 @@ def api_global_ties():
     ok = tx(pkt)
     if ok:
         dump_raw = bytes(new_raw)
+        # Keep the live-aux snapshot current (device now holds these ties).
+        if _live_aux is not None:
+            _live_aux = (_live_aux[0], decode_global_ties(dump_raw))
     return jsonify({'ok':ok, 'bytes':len(pkt),
                     'ties': decode_global_ties(dump_raw) if ok else None})
 
@@ -870,6 +909,10 @@ def api_write_loopdef():
     if ok:
         dump_raw = new_raw
         loopdefs = decode_all_loopdefs(dump_raw)
+        # Keep the live-aux snapshot current so a Live⇄Reference toggle reflects
+        # this edit (the device now holds it).
+        if _live_aux is not None:
+            _live_aux[0][idx] = loopdefs[idx]
     return jsonify({'ok':ok, 'bytes':len(pkt),
                     'loopdef': loopdefs[idx] if ok else None})
 
@@ -907,8 +950,10 @@ def api_restore_all():
 
 @app.route('/api/clear',methods=['POST'])
 def api_clear():
-    global dump_msgs,dump_map
-    dump_msgs=[]; dump_map={}; return jsonify({'ok':True})
+    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source
+    dump_msgs=[]; dump_map={}
+    _din_pristine=b''; _live_aux=None; aux_source='live'
+    return jsonify({'ok':True})
 
 @app.route('/api/send_raw',methods=['POST'])
 def api_send_raw():
@@ -1044,24 +1089,38 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
              0 0 8px rgba(0,220,80,0.45)}
 .sbt .si{font-size:22px;line-height:1;text-shadow:0 1px 2px rgba(0,0,0,0.7)}
 
-.main{flex:1;display:flex;flex-direction:column;overflow:hidden;background:#0e0e0e}
+.main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;background:#0e0e0e}
 
-/* === Preset tabs (scrollable row) ============================================ */
-.ptabs{height:24px;background:linear-gradient(180deg,#161616,#0a0a0a);
-  border-bottom:1px solid #000;display:flex;overflow-x:auto;flex-shrink:0;
-  box-shadow:inset 0 -1px 0 #2a2a2a}
-.ptabs::-webkit-scrollbar{height:4px}
+/* === Preset rail (vertical scrollable column) ================================ */
+.ptabs{width:166px;flex-shrink:0;background:linear-gradient(180deg,#161616,#0a0a0a);
+  border-right:1px solid #000;display:flex;flex-direction:column;overflow-y:auto;
+  overflow-x:hidden;box-shadow:inset -1px 0 0 #2a2a2a}
+.ptabs::-webkit-scrollbar{width:6px}
 .ptabs::-webkit-scrollbar-thumb{background:#333}
-.ptab{padding:3px 9px;color:#666;font-size:10px;cursor:pointer;
-  border-right:1px solid #000;white-space:nowrap;flex-shrink:0;
-  font-family:'Courier New',monospace;display:flex;align-items:center}
+.ptabs-hd{position:sticky;top:0;z-index:1;padding:4px 9px;font-size:9px;
+  font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:#888;
+  background:linear-gradient(180deg,#1e1e1e,#141414);border-bottom:1px solid #000}
+.ptab{padding:3px 9px;color:#777;font-size:10px;cursor:pointer;
+  border-bottom:1px solid #131313;border-left:3px solid transparent;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  font-family:'Courier New',monospace;display:block}
 .ptab:hover{color:#ddd;background:#1a1a1a}
 .ptab.act{color:var(--lcd);background:#0a2008;
-  border-bottom:2px solid var(--lcd);
+  border-left:3px solid var(--lcd);
   text-shadow:0 0 4px var(--lcd)}
 .ptab.dirty{color:var(--yel)}
-.ptab.dirty.act{color:var(--yel);border-bottom-color:var(--yel);
+.ptab.dirty.act{color:var(--yel);border-left-color:var(--yel);
   text-shadow:0 0 4px var(--yel);background:#201a00}
+
+/* === Loop-def / tie source toggle =========================================== */
+.src-toggle{display:flex;align-items:center;gap:6px;margin-bottom:10px}
+.src-lbl{font-size:10px;color:#888;font-weight:bold}
+.srcb{font-size:10px;padding:3px 9px;border:1px solid #000;border-radius:3px;
+  cursor:pointer;color:#aaa;background:var(--btnK);font-weight:bold}
+.srcb:hover{background:var(--btnKh);color:#ddd}
+.srcb.act{background:var(--btnG);color:#fff;box-shadow:0 0 6px rgba(0,220,80,0.4)}
+.srcb:disabled{opacity:0.4;cursor:not-allowed}
+.src-note{font-size:9px;color:#666;font-style:italic}
 
 /* === Canvas toolbar (routes action bar) ====================================== */
 .cbar{height:26px;background:linear-gradient(180deg,#202020,#0e0e0e);
@@ -1404,9 +1463,9 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 <div class="tb">
   <div class="tbt" onclick="openJSON()"><div class="ic">📂</div>Open</div>
   <div class="tbt" onclick="saveJSON()"><div class="ic">💾</div>Save</div>
-  <div class="tbt grn" onclick="document.getElementById('fi-syx').click()" title="Load a .syx dump file"><div class="ic">📦</div>Backup</div>
   <div class="tsep"></div>
   <div class="tbt red" onclick="clearPreset()"><div class="ic">✕</div>Clear Settings</div>
+  <div class="tbt red" onclick="resetPresetDefaults()" title="Reset this preset's every field to factory defaults (staged — review then Send)"><div class="ic">⟲</div>Reset Preset</div>
   <div class="tbt red" onclick="showPanel('settings');scrollToCard('card-identity')"><div class="ic">▣</div>Presets</div>
   <div class="tbt red" onclick="showPanel('loopdefs')"><div class="ic">⟲</div>Define Loops</div>
   <div class="tbt red" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
@@ -1468,10 +1527,10 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   </div>
 </div>
 
-<div class="main">
-
-<!-- Preset tabs row (shared across all panels) -->
+<!-- Preset selector rail (vertical, shared across all panels) -->
 <div class="ptabs" id="ptabs"></div>
+
+<div class="main">
 
 <!-- ============================================================================
      Device panel — skeumorphic render of the LR A-16 front panel,
@@ -1755,6 +1814,12 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
       auto-updates the other. Spill keeps the loop's audio flowing when the
       slot is bypassed in a group.
     </p>
+    <div class="src-toggle" id="aux-src-toggle">
+      <span class="src-lbl">Source:</span>
+      <button class="srcb act" id="srcb-live"  onclick="setAuxSource('live')">● Live device</button>
+      <button class="srcb"     id="srcb-ref"   onclick="setAuxSource('reference')">○ Capture-time</button>
+      <span class="src-note">also applies to wiring ties</span>
+    </div>
     <table class="tbl" id="loopdefs-tbl">
       <thead><tr>
         <th>#</th><th>Full Name (14)</th><th>Nick (8)</th>
@@ -1920,6 +1985,10 @@ function scrollToCard(id){
 function buildTabs() {
   const c = document.getElementById('ptabs');
   c.innerHTML = '';
+  const hd = document.createElement('div');
+  hd.className = 'ptabs-hd'; hd.textContent = 'Presets (256)';
+  c.appendChild(hd);
+  let active = null;
   for(let i=0;i<256;i++){
     const b = document.createElement('div');
     const dirty = !!dirtyCache[i];
@@ -1928,7 +1997,9 @@ function buildTabs() {
       + (i+1).toString().padStart(3,'0') + ' ' + (names.preset[i]||'P'+(i+1));
     b.onclick = (()=>{const idx=i; return ()=>switchPreset(idx);})();
     c.appendChild(b);
+    if(i===preset) active = b;
   }
+  if(active) active.scrollIntoView({block:'nearest'});
   updateDisp();
 }
 
@@ -1995,6 +2066,14 @@ async function connectUSB(){
       buildTabs(); buildNameInputs();
     }catch(e){}
     dirtyCache={};
+    // Connect re-pulled live loop-defs + ties; refresh them and the source toggle.
+    try{
+      const l=await fetch('/api/loopdefs').then(r=>r.json());
+      if(l.loopdefs && l.loopdefs.length) loopdefs=l.loopdefs;
+      renderLoopDefsPanel();
+    }catch(e){}
+    await loadTies();
+    await refreshAuxSourceUI();
     await loadPreset();
     if(typeof msg==='function') msg('✓ Read '+(r.loaded||0)+' presets over USB','#44cc44',3000);
   } else {
@@ -2187,6 +2266,7 @@ async function setSlotSpill(loopNum, value){
 
 // ── Loop-definition panel ──────────────────────────────────────────────────────
 function renderLoopDefsPanel(){
+  refreshAuxSourceUI();
   const tb = document.getElementById('loopdefs-rows');
   if(!tb) return;
   tb.innerHTML = '';
@@ -2542,6 +2622,65 @@ function statsUpdate(){
 function clearAll(){if(!confirm('Clear all connections for this preset?'))return;conns=[];buildJacks();drawCables();msg('Cleared','#ffcc00');}
 function make1to1(){conns=Array.from({length:16},(_,i)=>({in_ch:i+1,out_ch:i+1,color:COLORS[i%16]}));buildJacks();msg('⚠ 1:1 set','#ffcc00');}
 function clearPreset(){clearAll();}
+
+// Reset the CURRENT preset's every field to factory defaults (the decoded
+// factory pattern). Staged only — user reviews then clicks Send to LR.
+function resetPresetDefaults(){
+  const num = (preset+1).toString().padStart(3,'0');
+  if(!confirm('Reset preset #'+num+' to factory defaults?\n\n'
+    +'Name "Preset #'+num+'", Loop mode, no routes, trims 0, gains 127, '
+    +'no amp overrides, empty loop groups.\n\nStaged only — review, then Send to LR.'))return;
+  conns = [];
+  pstate = {
+    name_full: 'Preset #'+num,
+    name_nick: 'Pre -'+num,
+    mode: 'loop',
+    trim: Array(16).fill(0),
+    gains: Array(16).fill(127),
+    amps: Array(4).fill(0),
+    loop_g1: Array.from({length:16},()=>({loop:0,init:'on'})),
+    loop_g2: Array.from({length:16},()=>({loop:0,init:'on'})),
+    loaded: true
+  };
+  renderProps(); buildJacks(); renderDevice(); markDirty();
+  document.getElementById('sb-c').textContent=conns.length;
+  document.getElementById('sb-a').textContent=0;
+  msg('⚠ Reset to defaults — review, then Send','#ffcc00',3000);
+}
+
+// Loop-def / tie source toggle (Live device ⇄ Capture-time reference).
+async function setAuxSource(src){
+  const r = await fetch('/api/aux_source',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({source:src})}).then(r=>r.json()).catch(()=>null);
+  if(!r||!r.ok){msg('Source switch failed','#cc4444',2500);return;}
+  if(r.loopdefs) loopdefs = r.loopdefs;
+  syncAuxSourceUI(r.source, r.live_available);
+  renderLoopDefsPanel();
+  await loadTies();
+  msg(r.source==='live'?'Showing LIVE device values':'Showing capture-time reference','#44cc44',2500);
+}
+
+// Pull current source + live availability from the server and reflect it.
+async function refreshAuxSourceUI(){
+  try{
+    const s=await fetch('/api/aux_source').then(r=>r.json());
+    syncAuxSourceUI(s.source, s.live_available);
+  }catch(e){}
+}
+
+// Reflect the active source + availability in the toggle buttons.
+function syncAuxSourceUI(source, liveAvailable){
+  const live=document.getElementById('srcb-live'), ref=document.getElementById('srcb-ref');
+  if(!live||!ref) return;
+  live.classList.toggle('act', source==='live');
+  ref.classList.toggle('act', source==='reference');
+  live.textContent=(source==='live'?'● ':'○ ')+'Live device';
+  ref.textContent =(source==='reference'?'● ':'○ ')+'Capture-time';
+  live.disabled = (liveAvailable===false);
+  live.title = (liveAvailable===false) ? 'Connect to the Router to read live values' : '';
+}
+
 function copyConns(){copied=JSON.parse(JSON.stringify(conns));msg('Copied','#44cc44',2000);}
 function pasteConns(){if(!copied){alert('Nothing copied');return;}conns=JSON.parse(JSON.stringify(copied));buildJacks();markDirty();msg('⚠ Pasted','#ffcc00');}
 

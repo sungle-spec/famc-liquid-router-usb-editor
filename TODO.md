@@ -73,6 +73,21 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
 - [x] Removed all dead MIDI Python (rtmidi, `midi_out/in`, `list_ports`/`open_*`/`_rx_cb`).
 - [x] Loop-group slots are now editable + written (RE'd 2026-06-10).
 
+## 4b. UI refinements (user-requested, 2026-06-10) — DONE
+- [x] **Live ⇄ Capture-time source toggle** for loop-defs + ties (Loops panel). Both are
+      captured at connect (`_din_pristine` = reference, `_live_aux` = live cmd 0x08/0x0B);
+      `apply_aux_source()` + `POST /api/aux_source` flip between them with no USB re-pull.
+      `_live_aux` is kept current on loop-def/tie writes so the toggle always matches the device.
+      Hardware-verified with a live/reference divergence on loop #30 (then restored).
+- [x] **Removed** the redundant toolbar 📦 Backup button (only duplicated the card's "Load .syx…").
+- [x] **Reset Preset** toolbar button → stages the current preset to factory defaults
+      (name `Preset #NNN`, nick `Pre -NNN`, Loop mode, no routes, trim 0, gain 127, no amps,
+      empty loop groups), then user Sends. Client-side `resetPresetDefaults()`.
+- [x] **Vertical preset selector**: `#ptabs` moved out of `.main` into the `.body` flex row as a
+      166px rail between the icon sidebar and the panels; sticky "Presets (256)" header,
+      left-border active accent, auto-scrolls the active row into view. Verified unsquashed at
+      1440px (Settings + Loops panels screenshotted).
+
 ## 5. Housekeeping
 - [x] **Old repo pruned (non-destructively) 2026-06-10.** Chose to keep the `usb-midi`
       branch as a research archive and add a pointer instead of deleting it. Both `main`

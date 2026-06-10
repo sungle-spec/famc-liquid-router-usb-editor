@@ -77,6 +77,11 @@ editor fills with your live presets. Edit a preset's name, routing, mode, trims,
 amp switches and click **Send to LR** to write it back over USB. If a connect returns
 nothing, press **[sel]** on the device to return to its normal preset screen and retry.
 
+The 256 presets list down a **vertical rail** on the left (auto-scrolls to the selected one).
+**Reset Preset** stages the current preset back to factory defaults for review before you Send.
+In the **Loops** panel a **Live ⇄ Capture-time** toggle flips the loop-definition and wiring-tie
+display between the live device read and the bundled capture-time reference.
+
 ## Layout
 
 | Path | What |
