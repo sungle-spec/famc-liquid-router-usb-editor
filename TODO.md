@@ -26,20 +26,25 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       empty slot with the init flag set. No separate field.
 - [ ] *(low priority)* gain value-units and `[103:250]` (appears unused) still open.
 
-## 3. Phase 3 — USB write path  *(the big one)*
-- [ ] **RE the write packet.** The captured editor writes are
-      `F0 00 00 7A 00 <type> 01 … F7` (types 01/09/0A seen) — see
-      `scripts/ARTIFACTS/lf_protocol_capture.txt`. Work out the write-record layout
-      (it should mirror the 250-byte read record fields).
-- [ ] **Build a v6 write encoder** (editor model → write packet) in `app.py`.
-- [ ] **Replay-test on preset 256** over USB directly (no MIDI cable needed — USB write
-      is host→device on the same serial link). Verify by re-reading via v6 **and** the
-      device LCD. Start with a name change (safest, easy to confirm).
-- [ ] If naive write doesn't take: bracket FTDI params / check for a save/commit
-      command (the editor capture shows the full write sequence to mimic).
-- [ ] **Wire writes into the editor:** re-enable `tx()`, un-grey Save/Send buttons,
-      drop the read-only banner once proven.
-- [ ] **Restore preset 256** to empty afterwards (it currently holds test values).
+## 3. Phase 3 — USB write path
+**WRITE PROVEN 2026-06-10** (`scripts/lr_usb_write.py`, staged test on scratch #250):
+- [x] **No new encoder needed.** The Router accepts its proven **512-byte DIN preset
+      packet** (`F0 00 00 7A 00 0A 01 …F7`, built by `splice_preset`) **over USB** once
+      the C9 handshake puts it in Editor Mode @230400. The earlier USB-write failure was
+      wrong-baud + no-handshake. Device **ACKs each write with `f0 09 f7`**.
+- [x] Stage 1 identity write → byte-identical. Stage 2 name `USB TEST` → landed,
+      **LCD-confirmed**, only name bytes changed. Stage 3 ch3 trim=7 → one byte changed.
+      Stage 4 restore → #250 back to factory default. All surgical, all verified.
+- [x] Write-base packets come from a DIN dump (`lr_din_phase1.syx`, 256×512B).
+- [ ] **Stage 5 — wire into the editor (next):** replace `tx()` [app.py:507] with a
+      `usb_tx()` that opens the serial port, handshakes, sends the packet, reads the ACK.
+      All write endpoints funnel through `tx()`, so this is one chokepoint. Then un-grey
+      Save/Send and drop the read-only banner.
+- [ ] **Write-base sourcing for the editor:** `dump_map` from the USB read has no 512-byte
+      `'raw'`. Either (a) load a DIN reference dump for base packets, or (b) build a
+      v6→DIN 512-byte transcoder (splice live v6 fields into a per-index DIN template).
+- [ ] Scratch presets to tidy later (front panel or via writes): #256 (trim/gain),
+      #255 (Loop #005). #250 is already restored clean.
 
 ## 4. USB editor UI polish
 - [ ] Remove/hide the leftover MIDI UI: file **Browse .syx**, **Receive from LR**, and
