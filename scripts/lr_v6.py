@@ -12,8 +12,14 @@ Per-record field map (offsets within the 250-byte record):
   [23:55]   routing     32-byte bitmap, 16 inputs x 2 bytes;    VALIDATED 256/256
                         input i row at 23+(i-1)*2, output j = bit (j-1)
   [87:103]  gains       16 bytes, 0..127 (default 0x7F)         mapped (value units TBD)
-  [55:87]   trims/amps? all-zero in reference state             TODO (needs varied data)
-  [103:250] loop/extra  all-zero in reference state             TODO (needs varied data)
+  [121:137] trims       16 bytes, direct (ch1-2 unused on A-16) VALIDATED (ch3=10)
+  [155]     amps        hi-nibble=Force-ON map, lo=Force-OFF    VALIDATED 2026-06-10
+                        map, bit (amp-1); neither=Do Nothing    (on/off/on/off=0x5a)
+  [55:71]   loop GRP 1  16 slots x 1 byte: (init<<7)|loop_ref   VALIDATED 2026-06-10
+                        loop_ref 0=empty (1-30 = Loop #NNN), bit7=init ON;
+                        both halves confirmed (Loop#005 on=0x85 / off=0x05)
+  [71:87]   loop GRP 2  16 slots x 1 byte, same encoding        mapped (by symmetry)
+  [103:250] extra       unused in reference state               TODO (low priority)
 
 The v6 format is cleaner than DIN (plain bytes, no nibble packing). This parser
 covers the validated core fields; trims/amps/loop-groups need targeted-change
@@ -56,9 +62,17 @@ def decode_record(rec: bytes):
                 routing.append((i, j))
     gains = list(rec[87:103])    # 16 ch, direct 0..127 (default 0x7F)
     trims = list(rec[121:137])   # 16 ch, direct (ch1-2 unused on the A-16)
-    amp_raw = rec[155]           # 4 amp switches, bit-packed (encoding TBD)
+    amp_raw = rec[155]           # byte 155: hi-nibble=Force-ON map, lo=Force-OFF map
+    amps = []                    # per amp: 0=Do Nothing, 1=Force ON, 2=Force OFF
+    for i in range(4):
+        on = (amp_raw >> (4 + i)) & 1
+        off = (amp_raw >> i) & 1
+        amps.append(1 if on else 2 if off else 0)
+    g1 = [{'loop': rec[55 + i] & 0x7f, 'init': 'on' if rec[55 + i] & 0x80 else 'off'} for i in range(16)]
+    g2 = [{'loop': rec[71 + i] & 0x7f, 'init': 'on' if rec[71 + i] & 0x80 else 'off'} for i in range(16)]
     return {'name': name, 'nick': nick, 'mode': mode, 'connections': routing,
-            'gains': gains, 'trims': trims, 'amp_raw': amp_raw}
+            'gains': gains, 'trims': trims, 'amp_raw': amp_raw, 'amps': amps,
+            'loop_g1': g1, 'loop_g2': g2}
 
 
 def parse_dump(dump: bytes):

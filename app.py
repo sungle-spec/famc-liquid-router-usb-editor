@@ -549,18 +549,37 @@ def _v6_records(dump):
         i = e + 1
     return [dump[i + n*V6_REC_LEN: i + (n+1)*V6_REC_LEN] for n in range(256)]
 
+def _v6_amps(rec):
+    """Amp switches at byte 155: HIGH nibble = Force-ON bitmap, LOW nibble =
+    Force-OFF bitmap, bit (amp-1). Neither set = Do Nothing. (Mapped 2026-06-10
+    via front-panel diff: on/off/on/off = 0x5a, all-do-nothing = 0x00.)
+    Returns 4 values in UI units: 0=NONE, 1=Force ON, 2=Force OFF."""
+    amp = rec[155]
+    out = []
+    for i in range(4):
+        on = (amp >> (4 + i)) & 1
+        off = (amp >> i) & 1
+        out.append(1 if on else 2 if off else 0)
+    return out
+
 def _v6_decode(rec):
     conns = []
     for a in range(1, 17):
         base = 23 + (a-1)*2; bits = rec[base] | (rec[base+1] << 8)
         for b in range(1, 17):
             if bits & (1 << (b-1)): conns.append((a, b))
+    # Loop-group slots: GRP 1 at [55:71], GRP 2 at [71:87]; each slot one byte
+    # = (init<<7) | loop_ref (loop_ref 0=empty, 1-30=Loop #NNN). Mapped 2026-06-10.
+    g1 = [{'loop': rec[55+i] & 0x7f, 'init': 'on' if rec[55+i] & 0x80 else 'off'} for i in range(16)]
+    g2 = [{'loop': rec[71+i] & 0x7f, 'init': 'on' if rec[71+i] & 0x80 else 'off'} for i in range(16)]
     return {'name': rec[0:14].decode('ascii', 'replace').rstrip(),
             'nick': rec[14:22].decode('ascii', 'replace').rstrip(),
             'mode': _MODE_MAP.get(rec[22], 'loop'),
             'connections': conns,
             'gains': list(rec[87:103]),
-            'trims': list(rec[121:137])}
+            'trims': list(rec[121:137]),
+            'amps': _v6_amps(rec),
+            'loop_g1': g1, 'loop_g2': g2}
 
 def usb_load():
     """Pull a v6 dump and populate dump_map / PRESET_NAMES (the model the UI reads)."""
@@ -572,10 +591,10 @@ def usb_load():
     for idx in range(256):
         p = _v6_decode(recs[idx])
         dump_map[idx] = {'connections': p['connections'], 'gains': p['gains'], 'trim': p['trims'],
-                         'amps': [0, 0, 0, 0], 'mode': p['mode'],
+                         'amps': p['amps'], 'mode': p['mode'],
                          'name_full': p['name'], 'name_nick': p['nick'],
-                         'loop_g1': [{'loop': 0, 'init': 'on'}]*16,
-                         'loop_g2': [{'loop': 0, 'init': 'on'}]*16,
+                         'loop_g1': p['loop_g1'],
+                         'loop_g2': p['loop_g2'],
                          'schema': 5, 'usb': True}
         PRESET_NAMES[idx] = p['name']
     log('success', f'USB Direct: read {len(recs)} presets from {port}')
