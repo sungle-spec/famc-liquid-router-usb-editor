@@ -1100,11 +1100,12 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
 .ptabs-hd{position:sticky;top:0;z-index:1;padding:7px 11px;font-size:9px;
   font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:#888;
   background:linear-gradient(180deg,#1e1e1e,#141414);border-bottom:1px solid #000}
-.ptab{padding:6px 11px;color:#888;font-size:11px;line-height:1.3;cursor:pointer;
-  border-bottom:1px solid #161616;border-left:3px solid transparent;
+.ptab{padding:9px 12px;color:#b4b4b4;font-size:12px;line-height:1.4;cursor:pointer;
+  border-bottom:1px solid #1c1c1c;border-left:3px solid transparent;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   font-family:'Courier New',monospace;display:block}
-.ptab:hover{color:#ddd;background:#1a1a1a}
+.ptab:nth-child(even){background:rgba(255,255,255,0.018)}
+.ptab:hover{color:#fff;background:#1f1f1f}
 .ptab.act{color:var(--lcd);background:#0a2008;
   border-left:3px solid var(--lcd);
   text-shadow:0 0 4px var(--lcd)}
@@ -1730,14 +1731,6 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
     <label>Output / Send Names (16)</label>
     <div id="ng-out" class="name-grid"></div>
     <button class="btn g" onclick="saveNames()" style="margin-top:6px">💾 Save Names</button>
-  </div>
-
-  <div class="card">
-    <div class="ct">Raw SysEx</div>
-    <textarea id="raw-hex" placeholder="F0 00 00 7A ..."></textarea>
-    <div class="fg" style="margin-top:6px">
-      <button class="btn g" onclick="sendRaw()">▶ Send</button>
-    </div>
   </div>
 </div>
 
@@ -2871,13 +2864,6 @@ async function saveNames(){
 }
 
 // ── Misc ──────────────────────────────────────────────────────────────────────
-async function sendRaw(){
-  const h=document.getElementById('raw-hex').value;
-  await fetch('/api/send_raw',{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({hex:h})});
-  refreshLog();
-}
-
 let _msgTimer;
 function msg(text,color='#666',timeout=0){
   const e=document.getElementById('unsaved');
