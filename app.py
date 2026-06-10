@@ -39,9 +39,10 @@ CONFIRMED PROTOCOL (the 512-byte write packet):
 Run:  python app.py  →  http://localhost:5005
 Deps: pip3 install flask flask-socketio pyserial   (see requirements.txt)
 """
-import os, time, platform, threading
+import os, sys, time, platform, threading, secrets
+from functools import wraps
 from collections import defaultdict
-from flask import Flask, jsonify, request, render_template_string
+from flask import Flask, jsonify, request, render_template_string, abort, send_file
 from flask_socketio import SocketIO
 
 # ── Routing protocol ───────────────────────────────────────────────────────────
@@ -744,10 +745,59 @@ def apply_aux_source(source):
 
 # ── Flask ──────────────────────────────────────────────────────────────────────
 app=Flask(__name__); app.config['SECRET_KEY']='lrv10'
-socketio=SocketIO(app,cors_allowed_origins='*',async_mode='threading')
+# This editor is an UNAUTHENTICATED local tool that can write to your hardware.
+# It must only ever be reachable from this machine — restrict Socket.IO CORS to
+# the two local origins, bind localhost (see __main__), and guard every state-
+# changing route with an Origin/Host allow-list + a per-process CSRF token.
+ALLOWED_ORIGINS = ['http://127.0.0.1:5005', 'http://localhost:5005']
+socketio=SocketIO(app,cors_allowed_origins=ALLOWED_ORIGINS,async_mode='threading')
 
-@app.route('/') 
+# Per-process CSRF token (a fresh one each launch is fine for a single-user tool).
+CSRF_TOKEN = secrets.token_urlsafe(32)
+DEBUG_ENDPOINTS = False          # flipped on by --debug in __main__
+_LOCAL_HOSTS = {'127.0.0.1:5005', 'localhost:5005', '127.0.0.1', 'localhost'}
+
+def _is_local_request():
+    """Reject requests whose Origin (preferred) or Host header isn't local —
+    blocks another website's JS / DNS-rebinding from driving this server."""
+    origin = request.headers.get('Origin')
+    if origin is not None:
+        return origin.split('://', 1)[-1] in _LOCAL_HOSTS
+    return (request.host or '') in _LOCAL_HOSTS
+
+def require_local_csrf(fn):
+    """Decorator for routes with state-changing methods: the request must be local
+    AND carry the CSRF token. GET/HEAD pass through (safe on combined GET/POST
+    routes), so reads stay open while every write is guarded."""
+    @wraps(fn)
+    def _wrap(*a, **kw):
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            if not _is_local_request():
+                abort(403, 'non-local origin')
+            token = request.headers.get('X-CSRF-Token')
+            if not token and request.is_json:
+                token = (request.json or {}).get('_csrf')
+            if token != CSRF_TOKEN:
+                abort(403, 'bad or missing CSRF token')
+        return fn(*a, **kw)
+    return _wrap
+
+@app.route('/api/csrf')
+def api_csrf():
+    if not _is_local_request():
+        abort(403)
+    return jsonify({'token': CSRF_TOKEN})
+
+@app.route('/')
 def index(): return render_template_string(HTML)
+
+@app.route('/vendor/<path:fname>')
+def vendor_file(fname):
+    """Serve vendored client assets (e.g. socket.io) locally — no CDN needed."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor', fname)
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, mimetype='application/javascript')
 
 @app.route('/api/ports')
 def api_ports():
@@ -757,6 +807,7 @@ def api_ports():
     return jsonify({'out': dev, 'in': dev})
 
 @app.route('/api/connect',methods=['POST'])
+@require_local_csrf
 def api_connect():
     # For the USB editor, "connect" = handshake + pull + decode the whole dump.
     try:
@@ -767,6 +818,7 @@ def api_connect():
         return jsonify({'out': False, 'in': False, 'error': str(e)})
 
 @app.route('/api/load_bytes',methods=['POST'])
+@require_local_csrf
 def api_load_bytes():
     try:
         d=request.json; n=load_bytes(bytes(d['bytes']))
@@ -775,6 +827,8 @@ def api_load_bytes():
 
 @app.route('/api/preset/<int:pidx>')
 def api_preset(pidx):
+    if not _is_local_request():      # this leaks the user's rig; local-only
+        abort(403)
     m=dump_map.get(pidx)
     if not m:
         return jsonify({'connections':[],'gains':[112]*16,'trim':[0]*16,
@@ -795,6 +849,7 @@ def api_preset(pidx):
                     'schema':m.get('schema',5),'loaded':True})
 
 @app.route('/api/write_preset',methods=['POST'])
+@require_local_csrf
 def api_write_preset():
     d=request.json; pidx=d['preset_idx']
 
@@ -850,6 +905,7 @@ def api_loopdefs():
     return jsonify({'loopdefs': loopdefs, 'loaded': bool(dump_raw), 'source': aux_source})
 
 @app.route('/api/aux_source', methods=['GET','POST'])
+@require_local_csrf
 def api_aux_source():
     """Flip the loop-def + tie display between the LIVE device read (cmd 0x08/0x0B,
     pulled at connect) and the capture-time DIN reference. No USB re-pull — both
@@ -863,6 +919,7 @@ def api_aux_source():
                     'ties': decode_global_ties(dump_raw) if dump_raw else None})
 
 @app.route('/api/global_ties', methods=['GET','POST'])
+@require_local_csrf
 def api_global_ties():
     """GET returns current tie state. POST applies new state + transmits the
     containing cmd=0x0E record (512 bytes) to the device."""
@@ -890,6 +947,7 @@ def api_global_ties():
                     'ties': decode_global_ties(dump_raw) if ok else None})
 
 @app.route('/api/write_loopdef', methods=['POST'])
+@require_local_csrf
 def api_write_loopdef():
     """Apply edits to a loop definition and transmit the record sysex."""
     global dump_raw, loopdefs
@@ -917,6 +975,7 @@ def api_write_loopdef():
                     'loopdef': loopdefs[idx] if ok else None})
 
 @app.route('/api/restore_all',methods=['POST'])
+@require_local_csrf
 def api_restore_all():
     global dump_map
     if not dump_msgs: return jsonify({'ok':False,'error':'Nothing loaded'})
@@ -949,6 +1008,7 @@ def api_restore_all():
     return jsonify({'ok':True,'sent':sent,'total':total})
 
 @app.route('/api/clear',methods=['POST'])
+@require_local_csrf
 def api_clear():
     global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source
     dump_msgs=[]; dump_map={}
@@ -956,7 +1016,11 @@ def api_clear():
     return jsonify({'ok':True})
 
 @app.route('/api/send_raw',methods=['POST'])
+@require_local_csrf
 def api_send_raw():
+    # Arbitrary-bytes-to-hardware: only available when launched with --debug.
+    if not DEBUG_ENDPOINTS:
+        abort(404)
     try: return jsonify({'ok':tx(bytes.fromhex(request.json.get('hex','').replace(' ','')))})
     except Exception as e: return jsonify({'ok':False,'error':str(e)})
 
@@ -965,6 +1029,7 @@ def api_log():
     return jsonify({'entries':log_msgs[int(request.args.get('since',0)):],'total':len(log_msgs)})
 
 @app.route('/api/names',methods=['GET','POST'])
+@require_local_csrf
 def api_names():
     global PRESET_NAMES,CHAN_NAMES,OUT_NAMES
     if request.method=='POST':
@@ -984,7 +1049,7 @@ HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <title>LR A-16 Editor</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
+<script src="/vendor/socket.io.min.js"></script>
 <style>
 /* === LF-style skeumorphic palette ============================================ */
 :root{
@@ -1840,6 +1905,25 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 </div><!-- body -->
 
 <script>
+// ── CSRF: fetch a per-session token and attach it to every local POST ──────────
+// Must run before any state-changing fetch. Reads stay open; writes carry the token.
+window.__csrf = null;
+window.__csrfReady = fetch('/api/csrf').then(r=>r.json())
+  .then(j=>{ window.__csrf = j.token; }).catch(()=>{});
+(function(){
+  const _f = window.fetch.bind(window);
+  window.fetch = async function(url, opts={}){
+    const method = (opts.method||'GET').toUpperCase();
+    const local = typeof url==='string' &&
+      (url.startsWith('/') || url.includes('127.0.0.1:5005') || url.includes('localhost:5005'));
+    if(method!=='GET' && method!=='HEAD' && local){
+      if(!window.__csrf) await window.__csrfReady;     // ensure token before first write
+      opts.headers = Object.assign({}, opts.headers, {'X-CSRF-Token': window.__csrf});
+    }
+    return _f(url, opts);
+  };
+})();
+
 const sock = io();
 let preset = 0;                // current preset index 0-255
 let conns  = [];               // [{in_ch,out_ch,color}]
@@ -2890,6 +2974,20 @@ init();
 </html>'''
 
 if __name__=='__main__':
+    # --debug enables /api/send_raw (arbitrary bytes to the device); off by default.
+    DEBUG_ENDPOINTS = '--debug' in sys.argv
+    # Localhost-only by default — this is an unauthenticated tool that writes to
+    # your hardware. Override with FAMC_HOST=0.0.0.0 ONLY if you understand the risk.
+    host = os.environ.get('FAMC_HOST', '127.0.0.1')
+    port = int(os.environ.get('FAMC_PORT', '5005'))
     log('info',f"FAMC Liquid Router A-16 — USB Direct Editor (read/write) — {platform.system()}")
-    log('info','Open http://localhost:5005')
-    socketio.run(app,host='0.0.0.0',port=5005,debug=False,allow_unsafe_werkzeug=True)
+    log('info',f'Open http://localhost:{port}  (bound to {host}'
+               f'{"; send_raw debug ON" if DEBUG_ENDPOINTS else ""})')
+    # Auto-open the browser unless headless/debug or explicitly disabled.
+    if os.environ.get('FAMC_NO_BROWSER') != '1' and '--debug' not in sys.argv:
+        try:
+            import webbrowser, threading as _th
+            _th.Timer(1.0, lambda: webbrowser.open(f'http://localhost:{port}/')).start()
+        except Exception:
+            pass
+    socketio.run(app,host=host,port=port,debug=False,allow_unsafe_werkzeug=True)
