@@ -84,9 +84,13 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       (name `Preset #NNN`, nick `Pre -NNN`, Loop mode, no routes, trim 0, gain 127, no amps,
       empty loop groups), then user Sends. Client-side `resetPresetDefaults()`.
 - [x] **Vertical preset selector**: `#ptabs` moved out of `.main` into the `.body` flex row as a
-      166px rail between the icon sidebar and the panels; sticky "Presets (256)" header,
-      left-border active accent, auto-scrolls the active row into view. Verified unsquashed at
-      1440px (Settings + Loops panels screenshotted).
+      188px rail between the icon sidebar and the panels; sticky "Presets (256)" header,
+      left-border active accent, auto-scrolls the active row into view. After feedback, rows
+      tuned for legibility: ~47px tall (padding 13px, line-height 1.6, font 12px, content-box),
+      brighter text (`#b4b4b4`) + even-row striping — full names show uncropped. Verified via
+      headless-Chrome screenshots.
+- [x] **Removed the Raw SysEx card** from Settings (+ its unused `sendRaw` JS) — no longer
+      required. The `/api/send_raw` route stays as a harmless debug endpoint.
 
 ## 5. Housekeeping
 - [x] **Old repo pruned (non-destructively) 2026-06-10.** Chose to keep the `usb-midi`
