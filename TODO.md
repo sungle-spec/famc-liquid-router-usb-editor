@@ -9,26 +9,22 @@ Editor Mode / any menu, then retry.
 
 ---
 
-## 1. Visually verify the Phase 2 read editor  *(quick, do first)*
-- [ ] `python app.py` → open http://localhost:5005 → click **Connect**.
-- [ ] Confirm presets load with correct **names** and the **preset list** populates.
-- [ ] Spot-check routing presets **#1–#7** — does the routing matrix match the device?
-      (e.g. #1 = `(1,3),(3,1)`, #5 = `(1,7),(7,1)`, #7 = `(1,9),(9,1)`).
-- [ ] Confirm **preset 256** shows ch3 trim = 10 and ch7 gain = 104 (our test values).
-- [ ] Note anything that looks wrong (preset #, what you saw) for fixing.
+## 1. Visually verify the Phase 2 read editor  *(DONE 2026-06-10)*
+- [x] `python app.py` → http://localhost:5005 → **Connect** → 256 presets load.
+- [x] Names, preset list, routing, **trims (ch3=10)** and **gains (ch7=104)** all
+      verified correct against the device. Read path validated end-to-end.
 
-## 2. Finish the v6 field map (2 stragglers + 1 unknown)
-Method: change one thing on scratch **preset 256**, pull v6 (`scripts/lr_usb.py`),
-diff against a saved baseline (`scripts/lr_v6_remap.py` pattern).
-- [ ] **Amps** (located at byte **155**, bit-packed, encoding unclear). Set a *clean
-      single-channel* amp value (e.g. only ch1 = Force ON, rest Do Nothing), diff,
-      derive the 2-bits-per-channel mapping. Then decode in `lr_v6.py` + `app.py`.
-- [ ] **Loop-groups** (not yet located). Put preset 256 in **Loop Switch** mode, assign
-      one loop in Group 1 (device: full preset menu → Loop Group 1, or via the MIDI
-      editor), pull v6, diff to find the loop-group region + encoding (slot = loop_ref
-      + init-state). Add to the decoder.
-- [ ] **`0x80` block** (bytes 55–70, 16 ch, populated to 0x80 on save). Identify it —
-      likely a per-channel CC# / level / inversion field. Low priority.
+## 2. Finish the v6 field map  *(DONE 2026-06-10)*
+Done via `scripts/step2_diff.py` (front-panel before/after USB diffs — no write
+cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
+- [x] **Amps** (byte **155**): HIGH nibble = Force-ON bitmap, LOW = Force-OFF
+      bitmap, bit (amp-1); neither = Do Nothing. Validated on/off/on/off=0x5a.
+- [x] **Loop-groups**: GRP 1 = `[55:71]`, GRP 2 = `[71:87]`, 16 slots × 1 byte,
+      slot = `(init<<7) | loop_ref` (0=empty, 1-30=Loop #NNN). Both halves
+      confirmed on preset 255 (Loop #005 on=0x85 / off=0x05).
+- [x] **`0x80` block** mystery solved — it *is* the GRP-1 slot region; 0x80 = an
+      empty slot with the init flag set. No separate field.
+- [ ] *(low priority)* gain value-units and `[103:250]` (appears unused) still open.
 
 ## 3. Phase 3 — USB write path  *(the big one)*
 - [ ] **RE the write packet.** The captured editor writes are
@@ -64,9 +60,16 @@ diff against a saved baseline (`scripts/lr_v6_remap.py` pattern).
 ---
 
 ## Reference state (where we left off)
-- Read editor **works** end-to-end: `/api/connect` → 256 presets; `/api/preset`
-  returns correct routing/names/trims/gains. Browser visual check still pending (#1).
+- Read editor **works and is visually verified** end-to-end; the **v6 format is now
+  fully mapped** (name/nick/mode/routing/gains/trims/amps/loop-groups). Phase 3
+  (writes) is the only remaining development work.
 - Matched reference dumps committed: `lr_v6_phase1`/`lr_din_phase1` (defaults) and
   `lr_v6_tg`/`lr_din_tg` (preset 256 with distinctive trim/gain/amp values).
+- Step-2 mapping snapshots: `scripts/ARTIFACTS/step2_*.bin` (before, amp_base,
+  loop255_test, loop255_initoff) — pair with `scripts/step2_diff.py`.
 - Protocol capture from the live LF+ Editor: `scripts/ARTIFACTS/lf_protocol_capture.txt`.
 - `app.py` here = read-only; the original MIDI editor (other repo) is untouched.
+- **Scratch presets hold test data:** #256 (ch3 trim=10, ch7 gain=104) and #255
+  (GRP-1 slot-1 = Loop #005, init OFF). Clear on the front panel or in Phase 3.
+- **Device gotcha:** to leave any front-panel menu, *hold EXIT* (3-5s). The Menu
+  chord drops into `main - menu / A16 Ver 1.16` which only exits via hold-EXIT.
