@@ -1,0 +1,86 @@
+# FAMC Liquid Router A-16 — USB Direct Editor
+
+A browser-based editor for the [FAMC Liquid Router A-16](https://www.famcmusic.com/)
+that talks to the device over a **single USB-B cable**, natively on **Apple Silicon
+macOS** — no MIDI interface, no DIN cabling, no kext, no DriverKit extension, no
+Apple Developer account.
+
+FAMC went out of business and never released a working editor for modern macOS. This
+project reverse-engineered the device's USB protocol and rebuilt the editor around it.
+
+> **Companion project:** the original MIDI/DIN editor lives at
+> [famc-liquid-router-a16-editor](https://github.com/sungle-spec/famc-liquid-router-a16-editor).
+> This repo is the USB-direct variant and the home of the USB reverse-engineering work.
+
+## Status
+
+| Phase | State |
+|---|---|
+| EEPROM PID trick → native serial port | ✅ done |
+| USB protocol reverse-engineered (230400 baud) | ✅ done |
+| **Phase 2 — read-only editor** (connect, pull, render presets) | ✅ working |
+| Phase 3 — write path (save presets over USB) | ⬜ next ([TODO.md](TODO.md)) |
+| v6 fields: name, nick, mode, routing, trims, gains | ✅ decoded |
+| v6 fields: amps, loop-groups | ⬜ partial / TODO |
+
+## How it works (the short version)
+
+1. **EEPROM PID trick.** FAMC's Mac driver was an FTDI VCP **kext** that won't load on
+   Apple Silicon. Rewriting the device's FTDI EEPROM product ID from FAMC's custom
+   `0x87C1` to the standard FT-X `0x6015` makes **Apple's in-box driver** expose it as
+   `/dev/cu.usbserial-…`. Reversible; EEPROM backed up.
+2. **The protocol.** The device speaks a raw framed-serial protocol at **230400 baud**
+   (not the 31250 MIDI rate). A handshake puts it into Editor Mode; get-commands stream
+   all 256 presets back as fixed 250-byte records.
+3. **The editor.** `app.py` is a Flask app: connect → handshake → pull dump → decode →
+   render. Full protocol + field map in **[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
+
+## One-time device setup (EEPROM PID)
+
+The Router must be at the standard FTDI PID so macOS's built-in driver claims it:
+
+```bash
+brew install libusb
+python3 -m pip install pyftdi pyusb
+```
+```python
+from pyftdi.ftdi import Ftdi
+from pyftdi.eeprom import FtdiEeprom
+for pid in range(0x87C0, 0x87C7):
+    try: Ftdi.add_custom_product(0x0403, pid)
+    except ValueError: pass
+e = FtdiEeprom(); e.open('ftdi://0x0403:0x87c1/1')      # Router
+open('scripts/ARTIFACTS/eeprom_backup_87c1.bin','wb').write(bytes(e.data))  # BACK UP
+e.set_property('product_id', 0x6015); e.commit(dry_run=False); e.close()
+```
+Unplug/replug the USB-B cable → the Router appears as `/dev/cu.usbserial-LRXMUURQ`.
+(Backups are committed under `scripts/ARTIFACTS/`. To revert, write `0x87C1` back.)
+
+## Run the editor
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python app.py           # serves on http://localhost:5005
+```
+
+Then in the browser: click **Connect** — the device switches to "Editor Mode" and the
+editor fills with your presets. **Read-only for now** (Phase 2): you can browse names,
+routing, modes, trims, and gains; saving is disabled until Phase 3.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `app.py` | the USB Direct editor (Flask, port 5005, self-contained) |
+| `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
+| `FORUM_POST.md` | shareable write-up: running the LF+ Editor natively on Apple Silicon |
+| `TODO.md` | detailed next-steps |
+| `scripts/` | the reverse-engineering + diagnostic tools (`lr_v6.py`, `lr_usb.py`, `lf_interpose.c`, `capture_din.py`, …) |
+| `scripts/ARTIFACTS/` | reference data: EEPROM backups, matched v6/DIN dump pairs, protocol capture |
+
+## Safety notes
+
+- The editor is **read-only**; it never writes to the device (Phase 2).
+- The EEPROM change is reversible and backed up.
+- Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.

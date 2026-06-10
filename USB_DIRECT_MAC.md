@@ -1,0 +1,174 @@
+# USB-Direct on macOS — SOLVED (2026-06-09)
+
+> **Status: read path fully working.** The Liquid Router can be read over a single
+> USB-B cable from a modern Apple-Silicon Mac (macOS Tahoe 26.x), with **no kext,
+> no DriverKit extension, and no Apple Developer account.** This document is the
+> source of truth; `USB_ON_MAC_PLAN.md`, `USB_ON_MAC_INVESTIGATION.md`, and
+> `USB_EXECUTION.md` are the earlier exploration phase and contain assumptions that
+> turned out wrong (notably the 31250 baud and "device ignores serial" conclusions).
+
+## TL;DR
+
+1. **Rewrite the device's FTDI EEPROM product ID** from FAMC's custom value to the
+   standard FT-X PID `0x6015`. Apple's in-box FTDI driver then exposes it as a
+   normal serial port `/dev/cu.usbserial-<SN>`. Fully reversible.
+2. Talk to that port at **230400 baud, 8N1, DTR+RTS asserted**.
+3. Send the **connection handshake** `F0 00 00 7A 0F 0F C9 00 00 00 00 F7` (device
+   enters *Editor Mode*), then the **get-commands**, and it streams its full preset
+   memory back.
+
+`scripts/lr_usb.py` does all of this and parses the preset list.
+
+## Why the old plan failed
+
+The earlier investigation assumed the USB link ran at **31250 baud** (MIDI rate) and
+concluded the device "ignores serial" because every probe returned 0 bytes. Both
+were wrong:
+
+- The FTDI↔MCU UART runs at **230400 baud**. 31250 is only the *DIN MIDI* rate and
+  is unrelated to the USB link. At the wrong baud the device never understands the
+  request, so it never replies — and a silent device returns *zero* bytes, not
+  garbage, which is exactly what we saw.
+- The protocol is **raw framed serial**, not MIDI. Inner bytes can exceed `0x7F`
+  (e.g. `0xC9`), so it is *not* valid MIDI sysex despite the `F0…F7` framing.
+
+We also wrongly assumed FAMC's editor used MIDI/CoreMIDI (from an old 2013 Java jar).
+The current Mac **LF+ Editor is a Xojo app that talks plain serial** — its CoreMIDI
+use is only for syncing to *external* gear (Axe-FX, etc.).
+
+## Step 1 — Native serial port via the EEPROM PID trick
+
+FAMC's Mac driver (`FAMCusbSerialDriver.kext`, a rebranded `FTDIUSBSerialDriver`)
+only ever created a `/dev/cu.usbserial` port for FAMC's custom PIDs. It's a **kext**,
+so it will not load on Apple-Silicon / modern macOS. The modern equivalent: change
+the device's USB PID to a standard FTDI value so Apple's **in-box** DriverKit FTDI
+driver claims it.
+
+FAMC custom PIDs (VID `0x0403`):
+
+| Product | PID |
+|---|---|
+| Liquid Foot+ / +G2 | `0x87C0` |
+| **Liquid Router** | **`0x87C1`** |
+| X-Series | `0x87C2` |
+| G3 / G4 / G5 / G6 | `0x87C3`–`0x87C6` |
+
+Rewrite (one-time, reversible — **back up first**):
+
+```python
+from pyftdi.ftdi import Ftdi
+from pyftdi.eeprom import FtdiEeprom
+for pid in range(0x87C0, 0x87D0):
+    try: Ftdi.add_custom_product(0x0403, pid)
+    except ValueError: pass
+e = FtdiEeprom(); e.open('ftdi://0x0403:0x87c1/1')      # Router; Foot = 0x87c0
+open('eeprom_backup.bin', 'wb').write(bytes(e.data))     # BACK UP
+e.set_property('product_id', 0x6015)                     # FT-X standard PID
+e.commit(dry_run=False)
+e.close()
+```
+
+Unplug/replug the USB cable. The device now appears as `/dev/cu.usbserial-<SN>`
+(Router serial `LRXMUURQ`, Foot `LFXONA34`). Backups live at
+`scripts/ARTIFACTS/eeprom_backup_87c1.bin` (Router) and `eeprom_backup_LF_87c0.bin`
+(Foot).
+
+**To revert** (so FAMC's original Windows editor recognizes the device again): same
+code with `set_property('product_id', 0x87C1)` (or restore the backup bytes).
+
+## Step 2 — The serial protocol
+
+```
+port  : /dev/cu.usbserial-<SN>
+baud  : 230400, 8 data bits, no parity, 1 stop bit
+lines : DTR asserted, RTS asserted
+frame : F0 00 00 <MODEL> <DIR> .. <CMD> .. F7      (raw bytes; NOT MIDI — data may be > 0x7F)
+```
+
+- **MODEL** (byte[3]): Liquid Router `0x7A`, Liquid Foot+ `0x7C`.
+- **DIR** (byte[1]): `0x00` = host→device, `0x05` = device→host.
+
+| Purpose | Bytes (Router) |
+|---|---|
+| Connection handshake (enters Editor Mode) | `F0 00 00 7A 0F 0F C9 00 00 00 00 F7` |
+| Get-command CA | `F0 00 00 7A 0F 0F CA F7` |
+| Get-command 05 | `F0 00 00 7A 0F 0F 05 F7` |
+| Get-command 0D | `F0 00 00 7A 0F 0F 0D F7` |
+| Get-command 0F | `F0 00 00 7A 0F 0F 0F F7` |
+| Write (host→device) | `F0 00 00 7A 00 <type> 01 …F7` (types 01/09/0A seen) |
+
+On handshake the device replies `F0 05 00 7A …F7` and the front panel shows
+**"Editor Mode [sel] to exit"**. After the get-commands it streams all presets in
+62-byte FTDI read packets (62 data + 2 status per 64-byte USB frame).
+
+**Note on framing:** because data bytes can be `0xF7`, records are **length-based**,
+not `F7`-delimited. A v6 dump is a ~41-byte header (the F0..F7 handshake/status
+messages) followed by **256 fixed 250-byte preset records**.
+
+### v6 preset record map (250 bytes each)
+
+Reverse-engineered 2026-06-09 by cross-referencing a v6 dump against a DIN dump of
+the same device state (`scripts/lr_v6.py` decodes it; validated 256/256 vs DIN):
+
+| Field | Offset (in record) | Encoding | Status |
+|---|---|---|---|
+| name | 0–13 | 14 ASCII chars, space-padded | ✅ validated 256/256 |
+| nick | 14–21 | 8 ASCII chars (default `Pre -NNN`) | ✅ validated 256/256 |
+| mode | 22 | `0/1/2/3` = loop/route/fade/hard | ✅ validated 256/256 |
+| routing | 23–54 | 32-byte bitmap: input *i* row at `23+(i-1)*2`, output *j* = bit `(j-1)` | ✅ validated 256/256 |
+| gains | 87–102 | 16 bytes, direct 0–127 (default 0x7F) | ✅ confirmed (ch7=104) |
+| trims | 121–136 | 16 bytes, direct (ch1–2 unused on the A-16; trim applies ch3–16) | ✅ confirmed (ch3=10) |
+| amps | 155 | 4 switches, bit-packed | located; encoding TBD (DIN decoder also unreliable here) |
+| loop-groups | 103–120 / 137–249 region | — | TODO (needs a loop assignment to diff) |
+| `0x80` block | 55–70 | 16 bytes, default 0x80 | unknown (likely a per-channel CC/level field) |
+
+The v6 format is *cleaner* than DIN (plain bytes, no nibble packing) — notably its
+gains are **more reliable** than DIN's (the editor's DIN gain decoder has a
+mode-byte-sharing bug; v6 stores the true value). Reference matched pairs committed:
+`lr_v6_phase1.bin`/`lr_din_phase1.syx` (default state) and
+`lr_v6_tg.bin`/`lr_din_tg.syx` (with distinctive trim/gain/amp values on preset 256).
+
+## How the protocol was captured
+
+SIP blocks dtrace on this Mac, so the live LF+ Editor↔device serial traffic was
+captured with a **DYLD function interposer**. The editor is Developer-ID signed but
+has `flags=0x0` (no hardened runtime / no library validation), so
+`DYLD_INSERT_LIBRARIES` injection works with no sudo and no SIP changes.
+
+- `scripts/lf_interpose.c` — hooks `read`/`write` (filtered to the usbserial fd) and
+  `ioctl`, hex-logging both directions. Build (must be **x86_64** for the Rosetta
+  process): `clang -arch x86_64 -dynamiclib -O2 -o scripts/ARTIFACTS/lf_interpose.dylib scripts/lf_interpose.c`
+- Inject into a de-quarantined copy of the editor:
+  `DYLD_INSERT_LIBRARIES=.../lf_interpose.dylib "<app>/Contents/MacOS/LF+ Editor"`
+- Capture: `scripts/ARTIFACTS/lf_dyld_capture.txt`.
+
+## Scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/lr_usb.py` | **USB-Direct read transport** — handshake → dump → parse preset list. Validated: 255/256 presets. |
+| `scripts/famc_handshake.py` | Replay the reverse-engineered handshake against either device (`lf`/`lr`). |
+| `scripts/lf_interpose.c` | DYLD interposer used to capture the live protocol. |
+| `scripts/phase0_*.py`, `vcp_listen.py`, `lf_probe.py`, `phase2_usb_write.py` | Exploration/diagnostic scripts (historical). |
+
+Prereqs: `pyftdi`, `pyusb`, `pyserial` (in `requirements.txt`); `libusb` via Homebrew
+(only needed for EEPROM access at the custom PID — once at `0x6015` the in-box driver
+handles the serial port and plain `pyserial` is enough).
+
+## Status & next steps
+
+- [x] Native serial port (EEPROM trick) — both devices
+- [x] Connection handshake + baud (230400) reverse-engineered and proven
+- [x] Full preset read over USB (`scripts/lr_usb.py`, 255/256 presets parsed)
+- [x] LF+ Editor confirmed running natively on Apple Silicon via the same trick
+- [x] **Record-level v6 parser** — name, nick, mode, routing, **trims, gains** all
+      decoded and validated against DIN (`scripts/lr_v6.py`). 6 of 8 fields solid.
+- [ ] **v6 parser (last fields)** — amps (located at 155, encoding murky) and
+      loop-groups (need a loop assignment to diff). Both secondary.
+- [ ] **Flask editor integration** — add "USB Direct" as a transport alongside the
+      DIN/MIDI path, with a Settings toggle
+- [ ] **Write path** — replay-test the `F0 00 00 7A 00 <type> 01 …F7` write framing
+      on a safe preset, then enable saving over USB
+
+Once these land, the Router is a one-cable USB editor — no DIN cabling, no USB-MIDI
+interface.

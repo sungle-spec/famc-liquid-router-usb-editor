@@ -1,0 +1,2637 @@
+"""
+FAMC Liquid Router A-16 — Editor v11
+
+CONFIRMED PROTOCOL:
+  256 presets, each a 512-byte sysex packet (F0 .. F7).
+
+  Per-slot byte offsets (raw file bytes, slot = preset_idx * 512 in a full dump):
+    +0x00..+0x0A   11-byte header: F0 00 00 7A 00 0A 01 00 <sub> <0F> <0A>
+    +0x0B..+0x26   Full name (14 chars, nibble (hi,lo) ASCII)
+    +0x27..+0x36   Nick name (8 chars, nibble (hi,lo) ASCII)
+    +0x38..+0x7B   Routing matrix (decoded bytes 22-55, (lo,hi) nibble order)
+    +0x7A          Loop Group 1 slot 1 (loop ref) -- experimental
+    +0xB8..+0xD7   Gains ch1..ch16 (decoded bytes 86-101, (lo,hi) order)
+    +0xC5          Mode flag (0x0F = Loop Switch, 0x07 = Mix/Route) -- shares
+                    byte with gain ch7 high nibble; treat carefully.
+    +0xFD..+0x11C  Trim ch1..ch16 (32 bytes, (hi,lo) order, values 0..33)
+    +0x140..+0x147 Amp switches 1..4 (8 bytes, (hi,lo) order, values 0/1/2)
+    +0x1FE..+0x1FF  00 F7 trailer
+
+  NIBBLE ORDERS DIFFER ACROSS REGIONS:
+    - Name / trim / amp regions use (hi, lo): byte[N]=hi, byte[N+1]=lo
+    - Routing / gain regions use (lo, hi): existing nibble_dec convention
+
+  Write: NEVER reconstruct from decoded payload alone — name lives at +0x0B
+  which was previously treated as "schema" and clobbered on every write (v10 bug).
+  Instead, start from the preset's raw bytes and splice edits in place.
+
+Run:  python app.py  →  http://localhost:5001
+Mac:  pip3 install flask flask-socketio python-rtmidi
+Win:  pip  install flask flask-socketio python-rtmidi
+"""
+import time, platform
+from collections import defaultdict
+from flask import Flask, jsonify, request, render_template_string
+from flask_socketio import SocketIO
+
+# ── Routing protocol ───────────────────────────────────────────────────────────
+ADD_TERMS = [1, 0, 2, 1]   # indexed by (out_ch-1)//4
+
+def routing_bit_pos(in_ch, out_ch):
+    return (2*(in_ch-1) + ADD_TERMS[(out_ch-1)//4],  (out_ch-1)%8)
+
+def decode_routing(dec):
+    conns = []
+    for i in range(1, 17):
+        for j in range(1, 17):
+            bo, bit = routing_bit_pos(i, j)
+            if bo == 0 and bit == 0: continue          # skip active flag
+            pos = 22 + bo
+            if pos < len(dec) and dec[pos] & (1<<bit):
+                conns.append((i, j))
+    return conns
+
+def encode_routing(conns, tpl):
+    # Decoded byte 22 (= file +0x38) has DUAL purpose:
+    #   - low nibble (bits 0-3): preset MODE (0=Loop, 1=Route, 2=Fade, 3=Hard)
+    #   - high nibble (bits 4-7): routing bits for in=1 → out=5..8
+    # Preserve the low nibble; clear and rewrite the rest.
+    dec = bytearray(tpl)
+    for p in range(23, min(len(dec), 56)): dec[p] = 0
+    if len(dec) > 22:
+        dec[22] &= 0x0F    # keep mode nibble, clear routing nibble
+    for i, j in conns:
+        bo, bit = routing_bit_pos(i, j)
+        pos = 22+bo
+        if pos < len(dec): dec[pos] |= (1<<bit)
+    return bytes(dec)
+
+def nibble_dec(p):
+    """(lo, hi) order — used by the original v10 routing/gain parser."""
+    out = bytearray()
+    n = min(len(p) - (1 if len(p) % 2 else 0), 498)
+    for i in range(0, n, 2): out.append((p[i+1]<<4)|p[i])
+    return bytes(out)
+
+def nibble_enc(b):
+    """(lo, hi) order — matches nibble_dec."""
+    out = bytearray()
+    for byte in b: out.append(byte&0xF); out.append((byte>>4)&0xF)
+    return bytes(out)
+
+# ── Name / trim / amp helpers (hi, lo nibble order) ────────────────────────────
+NAME_FULL_OFF, NAME_FULL_LEN = 0x0B, 14   # full name: 14 chars = 28 bytes
+NAME_NICK_OFF, NAME_NICK_LEN = 0x27, 8    # nick:      8 chars  = 16 bytes
+TRIM_OFF, TRIM_N = 0xFD, 16               # 16 channels × 2 bytes each
+AMP_OFF,  AMP_N  = 0x140, 4               # 4 switches × 2 bytes each
+MODE_OFF = 0xC5                           # single byte (hi nibble); shares with gain ch7
+GAIN_FILE_OFF = 0xB8                      # 16 channels × 2 bytes each, (lo,hi)
+
+# Per-preset loop groups (raw, not nibble-encoded)
+# Each group: 16 slots × 2 bytes = 32 bytes. Slot = (loop_ref, flags).
+#   loop_ref: 0 = disabled/unassigned, 1..30 = Loop Definition number
+#   flags bit 3 (0x08): 0 = init ON, 1 = init OFF
+LOOP_G1_OFF = 0x7A
+LOOP_G2_OFF = 0x9A
+LOOP_SLOTS_PER_GROUP = 16
+LOOP_FLAG_INIT_OFF = 0x08
+
+# Loop definitions (global section)
+LOOPDEF_BASE   = 0x020000
+LOOPDEF_STRIDE = 132    # 0x84
+LOOPDEF_COUNT  = 30
+LOOPDEF_NAME_OFF  = 0x0B   # 14 chars, (hi,lo) nibble ASCII
+LOOPDEF_NICK_OFF  = 0x27   # 8 chars,  (hi,lo) nibble ASCII
+LOOPDEF_SPILL_OFF = 0x38   # 1 byte, 0=NO, 1=YES
+LOOPDEF_CHAN_OFF  = 0x3C   # 1 byte, 0..15 = ch 1..16 (Send == Return, linked by firmware)
+
+# Mode — confirmed via M1/M2/M3 dumps 2026-04-23: stored as a single byte
+# at +0x38 of each preset slot (this is the byte v10's encode_routing was
+# setting to 1 as an "active flag" when connections existed — which also
+# happens to be the Mix/Route mode value, explaining the accidental
+# compatibility).
+MODE_PRESET_OFF = 0x38
+MODE_VALUES  = {'loop': 0x00, 'route': 0x01, 'fade': 0x02, 'hard': 0x03}
+MODE_REVERSE = {0x00: 'loop', 0x01: 'route', 0x02: 'fade', 0x03: 'hard'}
+
+# Global Unbuffered Wiring Ties — isolated via 4 incremental dumps
+# (tie1..tie4_all_off) 2026-04-23. These are GLOBAL settings (not per-preset).
+# Stored in a cmd=0x0E global record starting at 0x02C780:
+#   0x02C86B bit 3:     IN1-IN2 tie    (1=YES, 0=NO)
+#   0x02C86B bits 0-1:  IN2-OUT3 tie   (0b01=YES, 0b10=NO)
+#   0x02C86C bit 0:     Front/Rear tie (1=YES, 0=NO)
+#   0x02C86C bits 1-2:  IN1-OUT2 tie   (0b01=YES, 0b10=NO)
+TIES_BYTE_B = 0x02C86B
+TIES_BYTE_C = 0x02C86C
+TIES_RECORD_START = 0x02C780        # start of cmd=0x0E record that contains ties
+TIES_RECORD_LEN   = 512             # stride between cmd=0x0E records
+
+def decode_global_ties(data):
+    if len(data) <= TIES_BYTE_C: return None
+    b1 = data[TIES_BYTE_B]
+    b2 = data[TIES_BYTE_C]
+    return {
+        'front_rear': bool(b2 & 0x01),
+        'in1_in2':    bool(b1 & 0x08),
+        'in1_out2':   (b2 & 0x06) == 0x02,   # bit 1 set alone
+        'in2_out3':   (b1 & 0x03) == 0x01,   # bit 0 set alone
+    }
+
+def apply_global_ties(data_bytearray, ties):
+    """Mutate data_bytearray in place to reflect the ties dict."""
+    b1 = data_bytearray[TIES_BYTE_B]
+    b2 = data_bytearray[TIES_BYTE_C]
+    # Front/Rear (bit 0 of 0x02C86C)
+    b2 = (b2 | 0x01) if ties.get('front_rear') else (b2 & ~0x01)
+    # IN1-IN2 (bit 3 of 0x02C86B)
+    b1 = (b1 | 0x08) if ties.get('in1_in2') else (b1 & ~0x08)
+    # IN1-OUT2 (bits 1-2 of 0x02C86C)
+    b2 = (b2 & ~0x06) | (0x02 if ties.get('in1_out2') else 0x04)
+    # IN2-OUT3 (bits 0-1 of 0x02C86B)
+    b1 = (b1 & ~0x03) | (0x01 if ties.get('in2_out3') else 0x02)
+    data_bytearray[TIES_BYTE_B] = b1 & 0xFF
+    data_bytearray[TIES_BYTE_C] = b2 & 0xFF
+
+def decode_hilo_string(raw, off, n_chars):
+    out = bytearray()
+    for i in range(n_chars):
+        hi = raw[off + i*2]; lo = raw[off + i*2 + 1]
+        if hi > 0x0F or lo > 0x0F: break
+        b = (hi << 4) | lo
+        if b == 0: break
+        out.append(b)
+    return out.decode('ascii', errors='replace').rstrip()
+
+def encode_hilo_string(s, n_chars):
+    """Pad/truncate s to n_chars ASCII chars, encode as (hi,lo) nibble pairs."""
+    padded = (s or '').encode('ascii', errors='replace')[:n_chars].ljust(n_chars, b' ')
+    out = bytearray()
+    for b in padded:
+        out.append((b >> 4) & 0xF)
+        out.append(b & 0xF)
+    return bytes(out)
+
+def decode_hilo_byte(raw, off):
+    return ((raw[off] & 0xF) << 4) | (raw[off+1] & 0xF)
+
+def encode_hilo_byte(val):
+    return bytes([(val >> 4) & 0xF, val & 0xF])
+
+def decode_lohi_byte(raw, off):
+    return ((raw[off+1] & 0xF) << 4) | (raw[off] & 0xF)
+
+def decode_trims(raw):
+    return [decode_hilo_byte(raw, TRIM_OFF + i*2) for i in range(TRIM_N)]
+
+def decode_amps(raw):
+    return [decode_hilo_byte(raw, AMP_OFF + i*2) for i in range(AMP_N)]
+
+def decode_gains(raw):
+    return [decode_lohi_byte(raw, GAIN_FILE_OFF + i*2) for i in range(16)]
+
+def decode_mode(raw):
+    """Mode byte at preset-slot +0x38.
+      0 = Loop Switch, 1 = Mix/Route, 2 = Fade Mute, 3 = Hard Mute
+    """
+    if len(raw) <= MODE_PRESET_OFF:
+        return 'loop'
+    return MODE_REVERSE.get(raw[MODE_PRESET_OFF] & 0x0F, 'loop')
+
+def decode_loop_group(raw, group_off):
+    """Return list of 16 slots as {'loop': 0..30, 'init': 'on'|'off'}.
+
+    Flag semantics per encode_loop_group: bit 3 (0x08) set = ON, clear = OFF.
+    """
+    slots = []
+    for i in range(LOOP_SLOTS_PER_GROUP):
+        loop_ref = raw[group_off + i*2]
+        flag     = raw[group_off + i*2 + 1]
+        if loop_ref == 0:
+            init_on = True   # default view for empty slots
+        else:
+            init_on = (flag & LOOP_FLAG_INIT_OFF) != 0
+        slots.append({'loop': loop_ref, 'init': 'on' if init_on else 'off'})
+    return slots
+
+def encode_loop_group(slots):
+    """Convert list of 16 slot dicts into 32 raw bytes.
+
+    Flag byte semantics — the majority of device-written "init ON" slots
+    (slot5_on.syx: preset 15 slots 1-6 all set init ON via device front
+    panel → all flags ended up 0x08):
+      - Unassigned slot (loop_ref=0): flag = 0
+      - Assigned slot with init ON:  flag = 0x08
+      - Assigned slot with init OFF: flag = 0x00
+
+    (An isolated preset-0 slot that showed flag=0x00 for "init ON" was
+    likely a default value before the user explicitly toggled init; device
+    appears to only write 0x08 when user presses B11 to toggle.)
+
+    Slot 1 firmware quirk: the A-16 treats the first assigned slot of each
+    group as the input/source and always loads it as bypassed regardless
+    of flag. Pressing slot-1's button on the device activates it normally.
+    """
+    out = bytearray(LOOP_SLOTS_PER_GROUP * 2)
+    for i, s in enumerate(slots[:LOOP_SLOTS_PER_GROUP]):
+        loop_ref = max(0, min(30, int(s.get('loop', 0))))
+        init_on  = s.get('init', 'on') == 'on'
+        out[i*2] = loop_ref
+        if loop_ref == 0:
+            out[i*2 + 1] = 0
+        else:
+            out[i*2 + 1] = LOOP_FLAG_INIT_OFF if init_on else 0
+    return bytes(out)
+
+# ── Loop definition helpers (global section) ───────────────────────────────────
+def loopdef_off(idx):
+    """File offset of loop-def record `idx` (0..29)."""
+    return LOOPDEF_BASE + idx * LOOPDEF_STRIDE
+
+def decode_loopdef(data, idx):
+    """Read a single loop definition from the full dump bytes."""
+    base = loopdef_off(idx)
+    if base + LOOPDEF_STRIDE > len(data):
+        return None
+    return {
+        'idx': idx,
+        'full_name': decode_hilo_string(data, base + LOOPDEF_NAME_OFF, 14),
+        'nick_name': decode_hilo_string(data, base + LOOPDEF_NICK_OFF, 8),
+        'spill':     bool(data[base + LOOPDEF_SPILL_OFF]),
+        'channel':   (data[base + LOOPDEF_CHAN_OFF] & 0xF) + 1,  # 1..16
+    }
+
+def decode_all_loopdefs(data):
+    return [decode_loopdef(data, i) for i in range(LOOPDEF_COUNT)]
+
+def splice_loopdef(data, idx, updates):
+    """Apply updates to loop-def `idx` in a full dump. Returns the raw 132-byte
+    sysex packet for that loop def (so it can be transmitted). Also mirrors
+    the channel byte at the separate ~0x02CAxx location — firmware keeps these
+    in sync automatically when edited via the device front panel.
+
+    updates: dict with any of full_name, nick_name, spill, channel (1..16).
+    """
+    base = loopdef_off(idx)
+    # Work on a mutable copy of the whole dump so we can also tweak mirrors
+    out = bytearray(data)
+
+    if 'full_name' in updates and updates['full_name'] is not None:
+        enc = encode_hilo_string(updates['full_name'], 14)
+        out[base + LOOPDEF_NAME_OFF : base + LOOPDEF_NAME_OFF + len(enc)] = enc
+    if 'nick_name' in updates and updates['nick_name'] is not None:
+        enc = encode_hilo_string(updates['nick_name'], 8)
+        out[base + LOOPDEF_NICK_OFF : base + LOOPDEF_NICK_OFF + len(enc)] = enc
+    if 'spill' in updates and updates['spill'] is not None:
+        out[base + LOOPDEF_SPILL_OFF] = 1 if updates['spill'] else 0
+    if 'channel' in updates and updates['channel'] is not None:
+        ch = max(1, min(16, int(updates['channel']))) - 1  # 0..15
+        out[base + LOOPDEF_CHAN_OFF] = ch
+
+    # Return the just-modified buffer plus the per-def sysex packet slice
+    pkt = bytes(out[base : base + LOOPDEF_STRIDE])
+    return bytes(out), pkt
+
+def preset_sub_ch(idx):
+    """Returns (sub, ch) for preset index 0-255"""
+    return idx >> 4, idx & 0xF
+
+def make_pkt(preset_idx, decoded_payload, schema):
+    """Legacy builder — kept for compatibility, but splice_preset() is preferred."""
+    sub, ch = preset_sub_ch(preset_idx)
+    index = preset_idx * 256 + 250
+    hdr = bytes([0xF0,0,0,0x7A, 0, 0x0A, 0x01,
+                 sub, (index>>8)&0xF, (index>>4)&0xF, index&0xF, schema])
+    return hdr + nibble_enc(decoded_payload) + bytes([0x00, 0xF7])
+
+def splice_preset(raw, updates):
+    """Start from an existing preset's raw 512-byte sysex packet and apply updates.
+    This preserves all unknown regions (name, mode, loop-group bytes, etc.) that
+    the old make_pkt would have clobbered.
+
+    updates keys (all optional):
+      name_full, name_nick   str
+      trim                   list[16] 0..33 (or None to leave a channel alone)
+      gains                  list[16] 0..255
+      amps                   list[4]  0..2
+      mode                   'loop' | 'route'
+      connections            list[(in,out)]  -- replaces routing bits
+    """
+    out = bytearray(raw)
+    # Ensure 512 bytes — pad if needed
+    if len(out) < 512:
+        out.extend(b'\x00' * (512 - len(out)))
+
+    if 'name_full' in updates and updates['name_full'] is not None:
+        enc = encode_hilo_string(updates['name_full'], NAME_FULL_LEN)
+        out[NAME_FULL_OFF:NAME_FULL_OFF+len(enc)] = enc
+    if 'name_nick' in updates and updates['name_nick'] is not None:
+        enc = encode_hilo_string(updates['name_nick'], NAME_NICK_LEN)
+        out[NAME_NICK_OFF:NAME_NICK_OFF+len(enc)] = enc
+
+    if updates.get('trim'):
+        for i, v in enumerate(updates['trim'][:TRIM_N]):
+            if v is None: continue
+            v = max(0, min(33, int(v)))
+            out[TRIM_OFF + i*2:TRIM_OFF + i*2 + 2] = encode_hilo_byte(v)
+
+    if updates.get('amps'):
+        for i, v in enumerate(updates['amps'][:AMP_N]):
+            if v is None: continue
+            v = max(0, min(15, int(v)))
+            out[AMP_OFF + i*2:AMP_OFF + i*2 + 2] = encode_hilo_byte(v)
+
+    if updates.get('gains'):
+        # Gains use (lo, hi) ordering at +0xB8
+        for i, v in enumerate(updates['gains'][:16]):
+            if v is None: continue
+            v = max(0, min(255, int(v)))
+            out[GAIN_FILE_OFF + i*2]     = v & 0xF
+            out[GAIN_FILE_OFF + i*2 + 1] = (v >> 4) & 0xF
+
+    # Routing — the existing decoded-payload encoder still works, we just
+    # splice its result into the slice between file +0x38 and +0x7C.
+    # IMPORTANT: this zeroes bytes +0x38..+0x7B (decoded bytes 22..55) which
+    # overlaps the first byte of Loop Group 1. Write loop groups AFTER.
+    if 'connections' in updates:
+        payload = nibble_dec(bytes(out[12:-1]))
+        payload = bytearray(encode_routing(updates['connections'], payload))
+        re_enc = nibble_enc(bytes(payload))
+        out[12:12+len(re_enc)] = re_enc
+
+    # Loop groups (per-preset, 16 slots × 2 bytes each). MUST come after
+    # routing encoding because Group 1's first byte sits inside the routing
+    # region and would otherwise be zeroed.
+    if updates.get('loop_g1') is not None:
+        enc = encode_loop_group(updates['loop_g1'])
+        out[LOOP_G1_OFF : LOOP_G1_OFF + len(enc)] = enc
+    if updates.get('loop_g2') is not None:
+        enc = encode_loop_group(updates['loop_g2'])
+        out[LOOP_G2_OFF : LOOP_G2_OFF + len(enc)] = enc
+
+    # Mode — confirmed at +0x38 low nibble (0=Loop, 1=Route, 2=Fade, 3=Hard).
+    # Preserves the high nibble (routing bits for in=1 → out=5..8).
+    if updates.get('mode') in MODE_VALUES:
+        nib = MODE_VALUES[updates['mode']]
+        out[MODE_PRESET_OFF] = (out[MODE_PRESET_OFF] & 0xF0) | nib
+
+    # Ensure trailer
+    if len(out) >= 2:
+        out[-2] = 0x00
+        out[-1] = 0xF7
+    return bytes(out)
+
+def parse_msg(data):
+    if len(data)<13 or data[0]!=0xF0 or list(data[1:4])!=[0,0,0x7A]: return None
+    sub=data[7]; ch_=data[8]
+    raw = bytes(data)
+    return {'type':data[5], 'sub':sub, 'ch':ch_,
+            'preset': (sub<<4)|ch_,
+            'index': (data[8]<<8)|(data[9]<<4)|data[10],
+            'schema': data[11],
+            'decoded': nibble_dec(data[12:-1]),
+            'raw': raw,
+            # Convenience decoded fields (only meaningful for type 0x0A preset msgs):
+            'name_full': decode_hilo_string(raw, NAME_FULL_OFF, NAME_FULL_LEN) if len(raw)>=NAME_FULL_OFF+NAME_FULL_LEN*2 else '',
+            'name_nick': decode_hilo_string(raw, NAME_NICK_OFF, NAME_NICK_LEN) if len(raw)>=NAME_NICK_OFF+NAME_NICK_LEN*2 else '',
+            'trim':  decode_trims(raw)  if len(raw)>TRIM_OFF+TRIM_N*2 else [0]*16,
+            'amps':  decode_amps(raw)   if len(raw)>AMP_OFF+AMP_N*2 else [0]*4,
+            'gains': decode_gains(raw)  if len(raw)>GAIN_FILE_OFF+32 else [112]*16,
+            'mode':  decode_mode(raw)   if len(raw)>MODE_OFF else 'loop',
+            'loop_g1': decode_loop_group(raw, LOOP_G1_OFF)
+                       if len(raw) >= LOOP_G1_OFF + LOOP_SLOTS_PER_GROUP*2 else None,
+            'loop_g2': decode_loop_group(raw, LOOP_G2_OFF)
+                       if len(raw) >= LOOP_G2_OFF + LOOP_SLOTS_PER_GROUP*2 else None,
+            }
+
+# ── App state ──────────────────────────────────────────────────────────────────
+dump_msgs = []
+dump_map  = {}          # preset_index → msg  (type 0x0A only)
+dump_raw  = b''         # full loaded file bytes (used for loop-def access)
+loopdefs  = []          # list of 30 loop-def dicts (from decode_loopdef)
+log_msgs  = []
+PRESET_NAMES = [f'Preset {i+1}' for i in range(256)]
+CHAN_NAMES   = ['GTR IN'] + [f'Return {i}' for i in range(2,17)]
+OUT_NAMES    = [f'Send {i}' for i in range(1,17)]
+
+def log(lv, msg):
+    log_msgs.append({'ts':time.strftime('%H:%M:%S'),'level':lv,'msg':msg})
+    if len(log_msgs)>500: log_msgs.pop(0)
+    print(f"[{lv}] {msg}")
+
+def load_bytes(data_bytes):
+    global dump_msgs, dump_map, dump_raw, loopdefs, PRESET_NAMES, CHAN_NAMES, OUT_NAMES
+    dump_raw = bytes(data_bytes)
+    msgs=[]; i=0
+    while i<len(data_bytes):
+        if data_bytes[i]==0xF0:
+            end=data_bytes.find(b'\xf7',i)
+            if end!=-1:
+                m=parse_msg(data_bytes[i:end+1])
+                if m: msgs.append(m)
+                i=end+1
+            else: i+=1
+        else: i+=1
+    dump_msgs=msgs; dump_map={}
+    for m in msgs:
+        if m['type']==0x0A:
+            dump_map[m['preset']]=m
+
+    # Decode the 30 loop definitions from the global section of the raw file
+    loopdefs = decode_all_loopdefs(dump_raw) if len(dump_raw) >= LOOPDEF_BASE + LOOPDEF_COUNT*LOOPDEF_STRIDE else []
+
+    # Populate preset name cache from decoded sysex.
+    for idx, m in dump_map.items():
+        nm = m.get('name_full','').strip()
+        if nm and idx < len(PRESET_NAMES):
+            PRESET_NAMES[idx] = nm
+
+    # Channel name records use sysex command 0x0E. Each record stores an 8-char
+    # name at +0x0B using the same (hi,lo) ASCII encoding as preset names.
+    # sub byte (+0x07) tells us channel index (1..16 for returns; 0x80+ for sends?).
+    for m in msgs:
+        if m.get('type') != 0x0E: continue
+        sub = m.get('sub', 0)
+        raw = m.get('raw', b'')
+        if len(raw) < NAME_NICK_OFF + NAME_NICK_LEN*2: continue
+        nm = decode_hilo_string(raw, NAME_FULL_OFF, NAME_NICK_LEN)
+        # sub 1..16 -> return channel 1..16
+        if 1 <= sub <= 16 and nm:
+            CHAN_NAMES[sub-1] = nm
+        # 0x80..0x8F likely = sends; handle if firmware uses that scheme
+        elif 0x80 <= sub <= 0x8F and nm:
+            OUT_NAMES[sub - 0x80] = nm
+
+    log('success',f"Loaded {len(msgs)} msgs, {len(dump_map)} presets")
+    return len(msgs)
+
+# ── MIDI ───────────────────────────────────────────────────────────────────────
+midi_out=None; midi_in=None; _sx=bytearray()
+
+def list_ports():
+    try:
+        import rtmidi
+        mo=rtmidi.MidiOut(); mi=rtmidi.MidiIn()
+        return [{'id':i,'name':n} for i,n in enumerate(mo.get_ports())], \
+               [{'id':i,'name':n} for i,n in enumerate(mi.get_ports())]
+    except Exception as e: log('error',str(e)); return [],[]
+
+def open_out(idx):
+    global midi_out
+    try:
+        import rtmidi; midi_out=rtmidi.MidiOut(); midi_out.open_port(idx)
+        log('success',f"OUT [{idx}]"); return True
+    except Exception as e: log('error',str(e)); return False
+
+def open_in(idx):
+    global midi_in,_sx
+    try:
+        import rtmidi; _sx=bytearray(); midi_in=rtmidi.MidiIn()
+        midi_in.open_port(idx)
+        midi_in.ignore_types(sysex=False,timing=True,active_sense=True)
+        midi_in.set_callback(_rx_cb)
+        log('success',f"IN [{idx}]"); return True
+    except Exception as e: log('error',str(e)); return False
+
+def _rx_cb(msg,_=None):
+    global _sx
+    b,__=msg; _sx.extend(b)
+    if 0xF7 in b: raw=bytes(_sx); _sx=bytearray(); _on_rx(raw)
+
+def _on_rx(data):
+    log('rx',f"RX {len(data)}B")
+    m=parse_msg(data)
+    if m and m['type']==0x0A:
+        dump_map[m['preset']]=m; dump_msgs.append(m)
+        socketio.emit('rx',{'preset':m['preset']})
+
+def tx(data):
+    # USB Direct editor is READ-ONLY in Phase 2 — writes land in Phase 3.
+    log('error', 'USB Direct editor is read-only (device writes not enabled yet)')
+    return False
+
+# ── USB Direct transport (v6 protocol over /dev/cu.usbserial @ 230400) ──────────
+# See USB_DIRECT_MAC.md. Device must be at FTDI PID 0x6015 (native serial port).
+USB_BAUD  = 230400
+USB_MODEL = 0x7A          # Liquid Router model byte
+V6_REC_LEN = 250
+_MODE_MAP = {0: 'loop', 1: 'route', 2: 'fade', 3: 'hard'}
+
+def usb_find_port():
+    import glob
+    g = glob.glob('/dev/cu.usbserial-*')
+    return g[0] if g else None
+
+def usb_pull_dump():
+    """Handshake + pull a full v6 dump. Returns (raw_bytes, port_name)."""
+    import serial, time
+    port = usb_find_port()
+    if not port:
+        raise RuntimeError('No /dev/cu.usbserial device found — is the Router plugged in and at PID 0x6015?')
+    ser = serial.Serial(port, USB_BAUD, timeout=0.2); ser.dtr = True; ser.rts = True
+    time.sleep(0.3); ser.reset_input_buffer()
+    mk = lambda *body: bytes([0xF0, 0, 0, USB_MODEL, *body, 0xF7])
+    ser.write(mk(0x0F, 0x0F, 0xC9, 0, 0, 0, 0)); ser.flush(); time.sleep(0.3)   # handshake -> Editor Mode
+    for x in (0xCA, 0x05, 0x0D, 0x0F):
+        ser.write(mk(0x0F, 0x0F, x)); ser.flush(); time.sleep(0.25)            # get-commands
+    buf = bytearray(); t0 = time.time(); last = t0
+    while time.time() - t0 < 10:
+        n = ser.in_waiting; c = ser.read(n if n else 1)
+        if c: buf.extend(c); last = time.time()
+        elif buf and time.time() - last > 1.5: break
+    ser.close()
+    return bytes(buf), port
+
+def _v6_records(dump):
+    i = 0
+    while i < len(dump) and dump[i] == 0xF0:          # skip the F0..F7 header msgs
+        e = dump.find(0xF7, i)
+        if e == -1: break
+        i = e + 1
+    return [dump[i + n*V6_REC_LEN: i + (n+1)*V6_REC_LEN] for n in range(256)]
+
+def _v6_decode(rec):
+    conns = []
+    for a in range(1, 17):
+        base = 23 + (a-1)*2; bits = rec[base] | (rec[base+1] << 8)
+        for b in range(1, 17):
+            if bits & (1 << (b-1)): conns.append((a, b))
+    return {'name': rec[0:14].decode('ascii', 'replace').rstrip(),
+            'nick': rec[14:22].decode('ascii', 'replace').rstrip(),
+            'mode': _MODE_MAP.get(rec[22], 'loop'),
+            'connections': conns,
+            'gains': list(rec[87:103]),
+            'trims': list(rec[121:137])}
+
+def usb_load():
+    """Pull a v6 dump and populate dump_map / PRESET_NAMES (the model the UI reads)."""
+    raw, port = usb_pull_dump()
+    if len(raw) < 256 * V6_REC_LEN:
+        raise RuntimeError(f'Short/garbled dump ({len(raw)} bytes) — reconnect and try again')
+    recs = _v6_records(raw)
+    dump_map.clear(); dump_msgs.clear()
+    for idx in range(256):
+        p = _v6_decode(recs[idx])
+        dump_map[idx] = {'connections': p['connections'], 'gains': p['gains'], 'trim': p['trims'],
+                         'amps': [0, 0, 0, 0], 'mode': p['mode'],
+                         'name_full': p['name'], 'name_nick': p['nick'],
+                         'loop_g1': [{'loop': 0, 'init': 'on'}]*16,
+                         'loop_g2': [{'loop': 0, 'init': 'on'}]*16,
+                         'schema': 5, 'usb': True}
+        PRESET_NAMES[idx] = p['name']
+    log('success', f'USB Direct: read {len(recs)} presets from {port}')
+    return len(recs), port
+
+# ── Flask ──────────────────────────────────────────────────────────────────────
+app=Flask(__name__); app.config['SECRET_KEY']='lrv10'
+socketio=SocketIO(app,cors_allowed_origins='*',async_mode='threading')
+
+@app.route('/') 
+def index(): return render_template_string(HTML)
+
+@app.route('/api/ports')
+def api_ports():
+    # Surface the USB-serial device as a single "port" so the UI populates.
+    p = usb_find_port()
+    dev = [{'id': 0, 'name': f'Liquid Router — USB Direct ({p.split("/")[-1]})'}] if p else []
+    return jsonify({'out': dev, 'in': dev})
+
+@app.route('/api/connect',methods=['POST'])
+def api_connect():
+    # For the USB editor, "connect" = handshake + pull + decode the whole dump.
+    try:
+        n, port = usb_load()
+        return jsonify({'out': True, 'in': True, 'loaded': n, 'port': port})
+    except Exception as e:
+        log('error', str(e))
+        return jsonify({'out': False, 'in': False, 'error': str(e)})
+
+@app.route('/api/load_bytes',methods=['POST'])
+def api_load_bytes():
+    try:
+        d=request.json; n=load_bytes(bytes(d['bytes']))
+        return jsonify({'ok':True,'count':n,'presets':len(dump_map)})
+    except Exception as e: log('error',str(e)); return jsonify({'ok':False,'error':str(e)})
+
+@app.route('/api/preset/<int:pidx>')
+def api_preset(pidx):
+    m=dump_map.get(pidx)
+    if not m:
+        return jsonify({'connections':[],'gains':[112]*16,'trim':[0]*16,
+                        'amps':[0]*4,'mode':'loop','name_full':'','name_nick':'',
+                        'active':False,'schema':5,'loaded':False})
+    # USB model stores precomputed connections; fall back to DIN decode if present.
+    conns = m['connections'] if 'connections' in m else decode_routing(m['decoded'])
+    return jsonify({'connections':conns,
+                    'gains':m.get('gains',[112]*16),
+                    'trim':m.get('trim',[0]*16),
+                    'amps':m.get('amps',[0]*4),
+                    'mode':m.get('mode','loop'),
+                    'name_full':m.get('name_full',''),
+                    'name_nick':m.get('name_nick',''),
+                    'loop_g1':m.get('loop_g1') or [{'loop':0,'init':'on'}]*16,
+                    'loop_g2':m.get('loop_g2') or [{'loop':0,'init':'on'}]*16,
+                    'active':bool(conns),
+                    'schema':m.get('schema',5),'loaded':True})
+
+@app.route('/api/write_preset',methods=['POST'])
+def api_write_preset():
+    d=request.json; pidx=d['preset_idx']
+
+    # Start from the preset's own raw bytes (required so we don't clobber
+    # name / mode / loop bytes with header-hardcoded defaults)
+    m=dump_map.get(pidx)
+    if not m:
+        return jsonify({'ok':False,
+            'error':f'Preset {pidx+1} not in loaded dump. Load a full SysEx dump first.'})
+
+    updates = {}
+    if 'connections' in d:
+        updates['connections'] = [(c[0],c[1]) for c in d['connections']]
+    for k in ('name_full','name_nick','trim','amps','gains','mode','loop_g1','loop_g2'):
+        if k in d and d[k] is not None:
+            updates[k] = d[k]
+
+    pkt = splice_preset(m['raw'], updates)
+    if not midi_out:
+        return jsonify({'ok':False,
+            'error':'MIDI OUT port not connected. Open Settings → MIDI Connection and click Connect.'})
+    ok = tx(pkt)
+    if ok:
+        # Update dump_map (the "current working state" view) so subsequent
+        # /api/preset reads reflect what we just sent.
+        # IMPORTANT: do NOT mutate dump_msgs — that list is the immutable
+        # copy of the loaded file, used by Restore All to revert edits.
+        m2 = parse_msg(pkt)
+        if m2 and m2['type'] == 0x0A:
+            dump_map[pidx] = m2
+        return jsonify({'ok':True,'bytes':len(pkt)})
+    return jsonify({'ok':False,'bytes':len(pkt),
+        'error':'MIDI transmission failed. Check the activity log for details.'})
+
+@app.route('/api/loopdefs')
+def api_loopdefs():
+    """Return all 30 loop definitions currently in memory."""
+    return jsonify({'loopdefs': loopdefs, 'loaded': bool(dump_raw)})
+
+@app.route('/api/global_ties', methods=['GET','POST'])
+def api_global_ties():
+    """GET returns current tie state. POST applies new state + transmits the
+    containing cmd=0x0E record (512 bytes) to the device."""
+    global dump_raw
+    if request.method == 'GET':
+        return jsonify({'ties': decode_global_ties(dump_raw) if dump_raw else None,
+                        'loaded': bool(dump_raw)})
+    # POST
+    if not dump_raw:
+        return jsonify({'ok':False, 'error':'Load a .syx dump first.'})
+    if not midi_out:
+        return jsonify({'ok':False, 'error':'MIDI OUT port not connected.'})
+    ties = (request.json or {}).get('ties') or {}
+    new_raw = bytearray(dump_raw)
+    apply_global_ties(new_raw, ties)
+    # Extract and transmit the containing cmd=0x0E record
+    pkt = bytes(new_raw[TIES_RECORD_START : TIES_RECORD_START + TIES_RECORD_LEN])
+    ok = tx(pkt)
+    if ok:
+        dump_raw = bytes(new_raw)
+    return jsonify({'ok':ok, 'bytes':len(pkt),
+                    'ties': decode_global_ties(dump_raw) if ok else None})
+
+@app.route('/api/write_loopdef', methods=['POST'])
+def api_write_loopdef():
+    """Apply edits to a loop definition and transmit the record sysex."""
+    global dump_raw, loopdefs
+    if not dump_raw:
+        return jsonify({'ok':False, 'error':'Load a .syx dump first.'})
+    if not midi_out:
+        return jsonify({'ok':False, 'error':'MIDI OUT port not connected.'})
+    d = request.json or {}
+    idx = int(d.get('idx', -1))
+    if not (0 <= idx < LOOPDEF_COUNT):
+        return jsonify({'ok':False, 'error':f'Invalid loop index {idx}'})
+    updates = {k: d[k] for k in ('full_name','nick_name','spill','channel') if k in d}
+    new_raw, pkt = splice_loopdef(dump_raw, idx, updates)
+    # Ensure the packet has a proper F7 terminator at its end; splice already
+    # preserves existing bytes so as long as the source had one, we're good.
+    ok = tx(pkt)
+    if ok:
+        dump_raw = new_raw
+        loopdefs = decode_all_loopdefs(dump_raw)
+    return jsonify({'ok':ok, 'bytes':len(pkt),
+                    'loopdef': loopdefs[idx] if ok else None})
+
+@app.route('/api/restore_all',methods=['POST'])
+def api_restore_all():
+    if not dump_msgs: return jsonify({'ok':False,'error':'Nothing loaded'})
+    if not midi_out:  return jsonify({'ok':False,'error':'MIDI OUT not connected'})
+    total = len(dump_msgs)
+    # Emit start event
+    socketio.emit('restore_progress', {'sent':0,'total':total,'phase':'start'})
+    sent = 0
+    for m in dump_msgs:
+        if not tx(m['raw']):
+            socketio.emit('restore_progress',
+                {'sent':sent,'total':total,'phase':'error',
+                 'error':f'TX failed at message {sent+1}'})
+            return jsonify({'ok':False,'sent':sent,'total':total,
+                            'error':f'Failed at message {sent+1}'})
+        sent += 1
+        # Emit progress every 10 messages to avoid flooding
+        if sent % 10 == 0 or sent == total:
+            socketio.emit('restore_progress',
+                {'sent':sent,'total':total,'phase':'progress'})
+        # Pace to roughly match MIDI wire speed (31250 baud = ~3KB/s).
+        # 512-byte packet needs ~130ms on the wire; 150ms sleep keeps the
+        # OS queue from outrunning the cable.
+        time.sleep(0.15)
+    # Restore sent the original (unedited) packets to the device, so reset
+    # dump_map back to those originals too — this discards any in-memory edits
+    # and keeps the editor view in sync with what the device now has.
+    global dump_map
+    new_map = {}
+    for m in dump_msgs:
+        if m.get('type') == 0x0A:
+            new_map[m['preset']] = m
+    dump_map = new_map
+    socketio.emit('restore_progress',{'sent':sent,'total':total,'phase':'done'})
+    return jsonify({'ok':True,'sent':sent,'total':total})
+
+@app.route('/api/clear',methods=['POST'])
+def api_clear():
+    global dump_msgs,dump_map
+    dump_msgs=[]; dump_map={}; return jsonify({'ok':True})
+
+@app.route('/api/send_raw',methods=['POST'])
+def api_send_raw():
+    try: return jsonify({'ok':tx(bytes.fromhex(request.json.get('hex','').replace(' ','')))})
+    except Exception as e: return jsonify({'ok':False,'error':str(e)})
+
+@app.route('/api/log')
+def api_log():
+    return jsonify({'entries':log_msgs[int(request.args.get('since',0)):],'total':len(log_msgs)})
+
+@app.route('/api/names',methods=['GET','POST'])
+def api_names():
+    global PRESET_NAMES,CHAN_NAMES,OUT_NAMES
+    if request.method=='POST':
+        d=request.json
+        if 'preset' in d: PRESET_NAMES=d['preset']
+        if 'chan'   in d: CHAN_NAMES=d['chan']
+        if 'out'    in d: OUT_NAMES=d['out']
+    return jsonify({'preset':PRESET_NAMES,'chan':CHAN_NAMES,'out':OUT_NAMES})
+
+@app.route('/api/summary')
+def api_summary():
+    return jsonify({'total':len(dump_msgs),'presets':len(dump_map)})
+
+# ── HTML ───────────────────────────────────────────────────────────────────────
+HTML = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LR A-16 Editor</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
+<style>
+/* === LF-style skeumorphic palette ============================================ */
+:root{
+  --bg:#0a0a0a;--bg2:#161616;--bg3:#1e1e1e;
+  --bd:#2a2a2a;--bdlt:#3a3a3a;
+  --grn:#00dd55;--grn2:#00aa44;
+  --lcd:#00ff44;--lcd-bg:#0a2808;
+  --acc:#ff7722;--red:#cc2222;--yel:#ffcc00;--blu:#4488cc;
+  --tx:#cccccc;--tx2:#888;--tx3:#555;
+  /* glossy red button */
+  --btnR:linear-gradient(180deg,#e04040 0%,#c02020 38%,#801010 62%,#a01818 100%);
+  --btnRh:linear-gradient(180deg,#ff5555 0%,#d03030 38%,#901818 62%,#b02020 100%);
+  /* glossy green button */
+  --btnG:linear-gradient(180deg,#40e060 0%,#20c040 38%,#108020 62%,#18a028 100%);
+  --btnGh:linear-gradient(180deg,#55ff75 0%,#30d050 38%,#189028 62%,#20b030 100%);
+  /* glossy gray/chrome button */
+  --btnK:linear-gradient(180deg,#707070 0%,#505050 38%,#2c2c2c 62%,#404040 100%);
+  --btnKh:linear-gradient(180deg,#858585 0%,#606060 38%,#383838 62%,#505050 100%);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
+  font-family:'Segoe UI',Tahoma,Arial,sans-serif;font-size:11px}
+
+/* === Title bar =============================================================== */
+.hdr{height:22px;background:linear-gradient(180deg,#3a3a3a 0%,#1a1a1a 100%);
+  border-bottom:1px solid #000;display:flex;align-items:center;
+  padding:0 10px;gap:10px;flex-shrink:0}
+.hdr-title{font-size:11px;color:#ddd;font-weight:bold;letter-spacing:0.5px}
+
+/* === Skeumorphic glossy toolbar ============================================== */
+.tb{height:72px;background:linear-gradient(180deg,#2a2a2a 0%,#0e0e0e 100%);
+  border-bottom:1px solid #000;
+  box-shadow:inset 0 1px 0 #3a3a3a, 0 1px 3px rgba(0,0,0,0.8);
+  display:flex;align-items:center;gap:6px;padding:6px 10px;flex-shrink:0}
+.tbt{min-width:58px;height:58px;border:1px solid #000;border-radius:5px;
+  cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:3px;color:#fff;font-size:9px;font-weight:bold;text-align:center;user-select:none;
+  text-shadow:0 1px 1px rgba(0,0,0,0.8);
+  background:var(--btnK);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.35),
+             inset 0 -2px 3px rgba(0,0,0,0.4),
+             0 2px 3px rgba(0,0,0,0.7);
+  position:relative;
+}
+.tbt:hover{background:var(--btnKh)}
+.tbt:active{transform:translateY(1px);
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.6), 0 1px 1px rgba(0,0,0,0.5)}
+.tbt.red{background:var(--btnR)} .tbt.red:hover{background:var(--btnRh)}
+.tbt.grn{background:var(--btnG)} .tbt.grn:hover{background:var(--btnGh)}
+.tbt .ic{font-size:20px;line-height:1;text-shadow:0 1px 2px rgba(0,0,0,0.7)}
+.tsep{width:1px;height:52px;background:linear-gradient(180deg,transparent,#333 50%,transparent);
+  margin:0 4px;flex-shrink:0}
+
+/* === LCD preset display (2-line green) ======================================= */
+.lcd-row{height:62px;background:linear-gradient(180deg,#1a1a1a,#0a0a0a);
+  border-bottom:1px solid #000;display:flex;align-items:center;gap:8px;
+  padding:5px 10px;flex-shrink:0}
+.lcd{flex:1;height:52px;min-width:0;
+  background:linear-gradient(180deg,#0d2a0a 0%,#051a04 100%);
+  border:3px solid #000;border-radius:4px;
+  box-shadow:inset 0 2px 6px rgba(0,0,0,0.9),0 0 12px rgba(0,255,68,0.15);
+  display:flex;align-items:center;padding:2px 12px;gap:12px;
+  font-family:'Courier New','Consolas',monospace;color:var(--lcd);
+  text-shadow:0 0 6px var(--lcd);}
+.pnum{font-size:24px;font-weight:bold;letter-spacing:1px;flex-shrink:0}
+.pname-disp{flex:1;min-width:0;font-size:14px;line-height:1.15;
+  white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.lcd-meta{display:flex;flex-direction:column;align-items:flex-end;gap:2px;
+  font-size:9px;color:#557755;font-family:'Courier New',monospace;padding-right:4px}
+.conn-ind{display:flex;align-items:center;gap:5px}
+.led{width:10px;height:10px;border-radius:50%;background:#551111;flex-shrink:0;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.9)}
+.led.on{background:radial-gradient(circle at 30% 30%,#66ff88,#008822);
+  box-shadow:0 0 8px var(--grn),inset 0 1px 2px rgba(0,0,0,0.4)}
+.conn-lbl{color:#557755;text-transform:uppercase;letter-spacing:0.5px}
+
+.lr-badge{width:70px;height:52px;border:1px solid #000;border-radius:3px;
+  background:linear-gradient(180deg,#2a2a2a,#0a0a0a);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  box-shadow:inset 0 1px 0 #3a3a3a, 0 1px 2px rgba(0,0,0,0.6);flex-shrink:0}
+.lr-badge .n{font-size:18px;font-weight:bold;color:#ddd;letter-spacing:1px;line-height:1}
+.lr-badge .s{font-size:7px;color:#888;letter-spacing:0.5px;margin-top:2px}
+
+/* === Body: sidebar + main ==================================================== */
+.body{display:flex;height:calc(100vh - 22px - 72px - 62px)}
+.sb{width:80px;background:linear-gradient(180deg,#1e1e1e,#0e0e0e);
+  border-right:1px solid #000;display:flex;flex-direction:column;
+  align-items:center;gap:4px;padding:8px 4px;flex-shrink:0;
+  box-shadow:inset -1px 0 0 #000, inset 1px 0 0 #2a2a2a}
+.sbt{width:70px;height:64px;border:1px solid #000;border-radius:4px;
+  cursor:pointer;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:3px;color:#ddd;font-size:10px;font-weight:bold;
+  user-select:none;text-shadow:0 1px 1px rgba(0,0,0,0.8);
+  background:var(--btnK);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.25),
+             inset 0 -2px 3px rgba(0,0,0,0.4),
+             0 1px 2px rgba(0,0,0,0.5)}
+.sbt:hover{background:var(--btnKh)}
+.sbt.act{background:var(--btnG);color:#fff;border-color:#000;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.35),
+             inset 0 -2px 3px rgba(0,0,0,0.3),
+             0 0 8px rgba(0,220,80,0.45)}
+.sbt .si{font-size:22px;line-height:1;text-shadow:0 1px 2px rgba(0,0,0,0.7)}
+
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden;background:#0e0e0e}
+
+/* === Preset tabs (scrollable row) ============================================ */
+.ptabs{height:24px;background:linear-gradient(180deg,#161616,#0a0a0a);
+  border-bottom:1px solid #000;display:flex;overflow-x:auto;flex-shrink:0;
+  box-shadow:inset 0 -1px 0 #2a2a2a}
+.ptabs::-webkit-scrollbar{height:4px}
+.ptabs::-webkit-scrollbar-thumb{background:#333}
+.ptab{padding:3px 9px;color:#666;font-size:10px;cursor:pointer;
+  border-right:1px solid #000;white-space:nowrap;flex-shrink:0;
+  font-family:'Courier New',monospace;display:flex;align-items:center}
+.ptab:hover{color:#ddd;background:#1a1a1a}
+.ptab.act{color:var(--lcd);background:#0a2008;
+  border-bottom:2px solid var(--lcd);
+  text-shadow:0 0 4px var(--lcd)}
+.ptab.dirty{color:var(--yel)}
+.ptab.dirty.act{color:var(--yel);border-bottom-color:var(--yel);
+  text-shadow:0 0 4px var(--yel);background:#201a00}
+
+/* === Canvas toolbar (routes action bar) ====================================== */
+.cbar{height:26px;background:linear-gradient(180deg,#202020,#0e0e0e);
+  border-bottom:1px solid #000;display:flex;align-items:center;gap:4px;
+  padding:0 7px;flex-shrink:0;box-shadow:inset 0 -1px 0 #2a2a2a}
+.cbt{padding:3px 9px;background:var(--btnK);border:1px solid #000;
+  color:#ddd;font-size:10px;font-weight:bold;cursor:pointer;border-radius:3px;
+  white-space:nowrap;user-select:none;text-shadow:0 1px 1px rgba(0,0,0,0.6);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.2), 0 1px 1px rgba(0,0,0,0.5)}
+.cbt:hover{background:var(--btnKh)}
+.cbt:active{transform:translateY(1px)}
+.cbt.g{background:var(--btnG);color:#fff}
+.cbt.g:hover{background:var(--btnGh)}
+.cbt.b{background:linear-gradient(180deg,#5599dd,#2266aa);color:#fff}
+
+/* === Route canvas (patch bay) ================================================ */
+.route-wrap{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.route-area{flex:1;display:grid;grid-template-columns:170px 1fr 170px;
+  overflow:hidden;position:relative;background:#050505}
+svg#rsvg{position:absolute;top:0;left:170px;pointer-events:none;z-index:5}
+.jcol{background:linear-gradient(180deg,#1a1a1a,#0a0a0a);border-right:1px solid #000;
+  overflow-y:auto;z-index:10;box-shadow:inset -1px 0 0 #2a2a2a}
+.jcol.rc{border-right:none;border-left:1px solid #000;
+  box-shadow:inset 1px 0 0 #2a2a2a}
+.jcol::-webkit-scrollbar{width:4px}
+.jcol::-webkit-scrollbar-thumb{background:#333}
+.jch{padding:6px 9px;background:#000;border-bottom:1px solid #2a2a2a;
+  font-size:9px;color:#777;letter-spacing:1.5px;text-transform:uppercase;
+  font-weight:bold;text-shadow:0 1px 0 rgba(0,0,0,0.9)}
+.jr{height:36px;display:flex;align-items:center;border-bottom:1px solid #1a1a1a;
+  padding:0 7px;gap:6px}
+.jr:hover{background:#1a1a1a}
+.jr.conn{background:#0e1e0e}
+.jsk{width:18px;height:18px;flex-shrink:0;border-radius:50%;cursor:pointer;
+  background:radial-gradient(circle at 35% 30%,#aaa 0%,#444 50%,#222 100%);
+  border:2px solid #111;
+  box-shadow:inset 0 -1px 2px rgba(0,0,0,0.6),0 1px 1px rgba(0,0,0,0.8)}
+.jsk:hover{transform:scale(1.12)}
+.jsk.lit{background:radial-gradient(circle at 35% 30%,#66ff88 0%,#229944 50%,#004411 100%);
+  box-shadow:0 0 6px var(--grn),inset 0 -1px 2px rgba(0,0,0,0.4)}
+.jsk.drag{box-shadow:0 0 8px var(--yel);border-color:#886600}
+.jinfo{flex:1;min-width:0}
+.jn{font-size:10px;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  font-weight:bold}
+.jid{font-size:9px;color:#666;font-family:'Courier New',monospace}
+.jid.lit{color:var(--lcd);text-shadow:0 0 3px var(--lcd)}
+.midcvs{background:#050505}
+
+.sbar{height:20px;background:linear-gradient(180deg,#161616,#0a0a0a);
+  border-top:1px solid #2a2a2a;display:flex;align-items:center;
+  padding:0 10px;gap:14px;font-size:10px;flex-shrink:0;color:#888}
+.sv{color:#ccc}
+#unsaved{font-size:10px;font-weight:bold}
+
+/* === Panels ================================================================== */
+.pv{display:none;flex:1;overflow-y:auto;padding:14px;background:#0e0e0e}
+.pv.act{display:block}
+.pv::-webkit-scrollbar{width:8px}
+.pv::-webkit-scrollbar-thumb{background:#333;border-radius:4px}
+
+.card{background:linear-gradient(180deg,#1e1e1e,#141414);
+  border:1px solid #000;border-radius:3px;padding:12px;margin-bottom:12px;
+  box-shadow:inset 0 1px 0 #2a2a2a, 0 2px 4px rgba(0,0,0,0.5)}
+.ct{color:var(--acc);font-size:10px;letter-spacing:1.5px;text-transform:uppercase;
+  margin-bottom:10px;font-weight:bold;
+  text-shadow:0 1px 0 rgba(0,0,0,0.8);border-bottom:1px solid #2a2a2a;
+  padding-bottom:6px}
+label{color:#888;font-size:10px;display:block;margin-bottom:3px;margin-top:6px;
+  text-transform:uppercase;letter-spacing:0.5px}
+select,input[type=text]{width:100%;padding:4px 8px;background:#0a0a0a;
+  border:1px solid #000;color:var(--tx);font-family:inherit;font-size:11px;
+  outline:none;border-radius:2px;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.6)}
+select:focus,input:focus{border-color:var(--grn)}
+.btn{padding:5px 12px;background:var(--btnK);border:1px solid #000;color:#ddd;
+  font-size:11px;font-weight:bold;cursor:pointer;border-radius:3px;
+  display:inline-block;user-select:none;
+  text-shadow:0 1px 1px rgba(0,0,0,0.6);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.2), 0 1px 1px rgba(0,0,0,0.5)}
+.btn:hover{background:var(--btnKh)}
+.btn:active{transform:translateY(1px)}
+.btn.g{background:var(--btnG);color:#fff}.btn.g:hover{background:var(--btnGh)}
+.btn.r{background:var(--btnR);color:#fff}.btn.r:hover{background:var(--btnRh)}
+.fg{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.f2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.f3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+
+.logw{background:#050505;border:1px solid #000;border-radius:2px;height:360px;
+  overflow-y:auto;padding:8px;font-size:10px;font-family:'Courier New',monospace;
+  box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)}
+.le{margin-bottom:1px}.le .ts{color:#444}
+.le.success .m{color:var(--grn)}.le.error .m{color:#dd4444}
+.le.tx .m{color:var(--blu)}.le.rx .m{color:var(--yel)}
+.le.info .m{color:#aaa}
+textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
+  font-family:'Courier New',monospace;font-size:10px;padding:8px;resize:vertical;
+  min-height:60px;border-radius:2px;box-shadow:inset 0 2px 4px rgba(0,0,0,0.6)}
+.name-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-bottom:8px}
+
+/* === Settings panel specifics ================================================ */
+.f-stack{display:flex;flex-direction:column;gap:10px}
+.boxlabel{font-size:10px;color:var(--acc);letter-spacing:1.2px;
+  text-transform:uppercase;font-weight:bold;margin-bottom:6px;
+  border-bottom:1px solid #2a2a2a;padding-bottom:4px}
+
+.tbl{width:100%;border-collapse:collapse;font-size:10px}
+.tbl th{background:linear-gradient(180deg,#2c2c2c,#1c1c1c);
+  color:#bbb;text-transform:uppercase;letter-spacing:0.5px;
+  padding:4px 6px;border:1px solid #000;text-align:left;font-weight:bold}
+.tbl td{background:#0a0a0a;color:#ccc;padding:3px 6px;
+  border:1px solid #1a1a1a;font-family:'Courier New',monospace}
+.tbl tr:nth-child(even) td{background:#121212}
+.tbl td select,.tbl td input{font-size:10px;padding:2px 4px;height:22px;
+  font-family:'Courier New',monospace}
+.tbl td.st-on{color:var(--grn);font-weight:bold}
+.tbl td.st-off{color:#555}
+
+.amp-row{display:grid;grid-template-columns:30px 1fr;gap:6px;align-items:center;
+  margin-bottom:5px}
+.amp-row .lbl{font-size:10px;color:#888;font-weight:bold;text-align:right}
+
+/* Unbuffered Wiring rows */
+.wire-row{display:grid;grid-template-columns:160px 120px;gap:8px;align-items:center;
+  margin-bottom:5px}
+.wire-lbl{font-size:10px;color:#ccc;font-weight:normal;text-align:right;
+  font-family:'Courier New',monospace;letter-spacing:0.3px}
+.wire-row select{width:100%}
+
+/* Name/nick inputs at top of settings */
+.preset-id-card{display:grid;grid-template-columns:80px 1fr 1fr;gap:10px;
+  align-items:end}
+.preset-id-card .num-big{font-size:32px;font-weight:bold;color:var(--lcd);
+  font-family:'Courier New',monospace;text-shadow:0 0 6px var(--lcd);
+  text-align:center;background:var(--lcd-bg);border:2px solid #000;border-radius:3px;
+  padding:4px 8px;box-shadow:inset 0 2px 4px rgba(0,0,0,0.8)}
+.preset-id-card input.nm,.preset-id-card input.nk{
+  background:var(--lcd-bg);color:var(--lcd);
+  font-family:'Courier New',monospace;font-size:13px;
+  text-shadow:0 0 4px var(--lcd);border:2px solid #000;padding:5px 8px;
+  box-shadow:inset 0 2px 4px rgba(0,0,0,0.8)}
+
+/* === Vertical mixer faders (Trim / Gain) ===================================== */
+.mixer{flex:1;background:linear-gradient(180deg,#181818,#0a0a0a);
+  padding:20px 18px;overflow-y:auto;display:flex;flex-direction:column}
+.mixer .mx-title{font-size:12px;color:var(--acc);text-transform:uppercase;
+  letter-spacing:2px;font-weight:bold;margin-bottom:14px;text-align:center}
+.mixer .mx-strips{display:flex;gap:10px;justify-content:center;
+  flex-wrap:nowrap;flex:1;align-items:stretch;min-height:0}
+.mx-strip{width:58px;background:linear-gradient(180deg,#2a2a2a,#181818);
+  border:1px solid #000;border-radius:3px;
+  box-shadow:inset 0 1px 0 #3a3a3a, 0 2px 4px rgba(0,0,0,0.6);
+  display:flex;flex-direction:column;align-items:center;padding:8px 0 6px 0;
+  gap:6px;position:relative}
+.mx-strip.disabled{opacity:0.35}
+.mx-strip .mx-lbl{font-size:10px;color:#bbb;font-weight:bold;
+  font-family:'Courier New',monospace;text-align:center;line-height:1.1;
+  padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%}
+.mx-strip .mx-ch{font-size:14px;color:var(--lcd);font-weight:bold;
+  font-family:'Courier New',monospace;text-shadow:0 0 4px var(--lcd);
+  background:#0a1a08;border:1px solid #000;border-radius:2px;
+  padding:2px 0;width:40px;text-align:center;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.7)}
+.mx-strip .mx-val{font-size:10px;color:var(--lcd);
+  font-family:'Courier New',monospace;min-height:12px;text-shadow:0 0 3px var(--lcd)}
+.mx-strip.muted .mx-val{color:var(--red);text-shadow:0 0 3px var(--red)}
+.mx-strip .mx-rail{flex:1;width:18px;background:linear-gradient(180deg,#050505,#1a1a1a);
+  border:1px solid #000;border-radius:2px;position:relative;
+  box-shadow:inset 0 1px 3px rgba(0,0,0,0.9);min-height:150px;display:flex;
+  justify-content:center;align-items:stretch;padding:10px 0}
+.mx-strip .mx-fader{-webkit-appearance:slider-vertical;appearance:slider-vertical;
+  writing-mode:vertical-lr;direction:rtl;
+  width:30px;height:100%;background:transparent;outline:none;cursor:pointer}
+.mx-strip .mx-fader::-webkit-slider-runnable-track{width:4px;background:#2a2a2a}
+.mx-strip .mx-fader::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+  width:40px;height:22px;background:linear-gradient(180deg,#cccccc 0%,#888 45%,#444 55%,#666 100%);
+  border:1px solid #000;border-radius:3px;cursor:pointer;
+  box-shadow:inset 0 1px 0 #fff, 0 2px 3px rgba(0,0,0,0.7)}
+.mx-strip .mx-fader::-moz-range-thumb{width:40px;height:22px;
+  background:linear-gradient(180deg,#cccccc 0%,#888 45%,#444 55%,#666 100%);
+  border:1px solid #000;border-radius:3px;cursor:pointer}
+.mx-strip .mx-fader::-moz-range-track{width:4px;background:#2a2a2a}
+.mx-strip.disabled .mx-fader{pointer-events:none}
+
+/* small horizontal sliders kept as fallback / for inline use */
+.sliders .chgrid{display:grid;gap:4px}
+.sliders .ch{display:flex;flex-direction:column;align-items:center;gap:2px}
+.sliders .ch .n{font-size:9px;color:#666}
+.sliders .ch .v{font-size:9px;color:var(--lcd);font-family:'Courier New',monospace}
+.sliders .ch input[type=range]{width:100%;-webkit-appearance:none;appearance:none;
+  height:4px;background:#333;outline:none;cursor:pointer}
+.sliders .ch input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+  width:12px;height:12px;background:var(--grn);border-radius:50%;cursor:pointer}
+.sliders .ch.muted .v{color:var(--red)}
+
+/* AMP override buttons (in Settings) */
+.amp{width:36px;height:28px;background:var(--btnK);border:1px solid #000;
+  border-radius:3px;cursor:pointer;display:inline-flex;align-items:center;
+  justify-content:center;color:#bbb;font-size:10px;font-weight:bold;
+  user-select:none;text-shadow:0 1px 1px rgba(0,0,0,0.6);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.2), 0 1px 1px rgba(0,0,0,0.5)}
+.amp.on{background:linear-gradient(180deg,#ff7733,#aa4411);color:#fff;
+  border-color:#000;box-shadow:inset 0 1px 0 rgba(255,255,255,0.3),0 0 6px rgba(255,120,50,0.6)}
+.amp-sel{display:inline-flex;gap:4px}
+.amp-sel .amp{min-width:60px}
+
+/* Mode dropdown in settings */
+.mode-sel select{max-width:220px}
+
+/* Header banner */
+#banner{font-size:11px;font-weight:bold;padding:0 10px;flex:1;text-align:right}
+
+/* === Device panel — skeumorphic 1U render ============================ */
+.dev-wrap{display:flex;flex-direction:column;gap:18px;padding:24px 20px;align-items:center}
+.dev-rack{position:relative;width:100%;max-width:920px;
+  background:linear-gradient(180deg,#1c1c1c 0%,#0a0a0a 50%,#161616 100%);
+  border:1px solid #000;border-radius:6px;padding:14px 60px 14px 60px;
+  box-shadow:0 6px 14px rgba(0,0,0,0.7), inset 0 1px 0 rgba(255,255,255,0.08)}
+.rack-ear{position:absolute;top:8px;bottom:8px;width:42px;
+  background:linear-gradient(180deg,#2a2a2a 0%,#0e0e0e 100%);
+  border:1px solid #000;border-radius:3px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.1)}
+.rack-ear.left{left:8px}
+.rack-ear.right{right:8px}
+/* Rack-ear screw dimples */
+.rack-ear::before, .rack-ear::after{
+  content:'';position:absolute;left:50%;width:8px;height:8px;border-radius:50%;
+  margin-left:-4px;background:radial-gradient(circle at 35% 30%,#666,#111);
+  box-shadow:inset 0 0 1px rgba(0,0,0,0.8)}
+.rack-ear::before{top:14px}
+.rack-ear::after{bottom:14px}
+
+.dev-front{position:relative;display:grid;
+  grid-template-columns:170px 1fr 90px;
+  gap:14px;align-items:start;
+  background:linear-gradient(180deg,#0e0e0e 0%,#191919 100%);
+  border:1px solid #000;border-radius:4px;padding:14px 14px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.06), inset 0 -1px 0 #000}
+
+/* LCD */
+.dev-lcd{grid-column:1;grid-row:1;
+  background:linear-gradient(180deg,#7da534 0%,#90c33d 60%,#7da534 100%);
+  border:3px solid #000;border-radius:3px;padding:6px 10px;
+  font-family:'Courier New','Consolas',monospace;color:#0a0a0a;
+  font-weight:bold;line-height:1.1;letter-spacing:0.5px;
+  box-shadow:inset 0 2px 4px rgba(0,0,0,0.4),0 0 8px rgba(125,165,52,0.3);
+  min-height:42px;display:flex;flex-direction:column;justify-content:center}
+.dev-lcd-l1, .dev-lcd-l2{font-size:13px;text-shadow:0 0 1px rgba(0,0,0,0.4)}
+
+/* Brand below LCD */
+.dev-brand{grid-column:1;grid-row:2;font-size:9px;color:#aaa;
+  letter-spacing:0.6px;margin-top:6px;text-align:center;
+  font-family:'Helvetica',Arial,sans-serif}
+.dev-brand b{color:#ddd;letter-spacing:-1px}
+
+/* Buttons row + labels */
+.dev-buttons{grid-column:2;grid-row:1;
+  display:grid;grid-template-columns:repeat(16,1fr);gap:5px;
+  align-items:end;padding:0 4px;min-height:42px}
+.dev-blabels{grid-column:2;grid-row:2;display:grid;
+  grid-template-columns:repeat(16,1fr);gap:1px;font-size:8px;
+  color:#888;text-transform:lowercase;letter-spacing:0.3px;text-align:center;
+  margin-top:6px;padding:0 4px}
+.dev-blabels > div{border-top:1px solid #333;padding-top:4px}
+
+.dev-btn{position:relative;width:100%;aspect-ratio:1/1.2;
+  background:radial-gradient(ellipse at 30% 20%,#666 0%,#222 60%,#0a0a0a 100%);
+  border:1px solid #000;border-radius:3px;cursor:default;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),0 1px 2px rgba(0,0,0,0.6);
+  display:flex;align-items:center;justify-content:center;
+  font-size:7px;color:#444;font-weight:bold;user-select:none}
+/* Numeric label above each button */
+.dev-buttons .num{position:absolute;top:-12px;left:0;right:0;
+  font-size:8px;color:#888;text-align:center;font-family:Arial}
+/* Lit button states */
+.dev-btn.g-on{background:radial-gradient(ellipse at 30% 20%,#aaff66 0%,#00cc44 50%,#003311 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.3),0 0 8px #00ff44,0 1px 2px rgba(0,0,0,0.6);
+  color:#000}
+.dev-btn.g-off{background:radial-gradient(ellipse at 30% 20%,#446644 0%,#1f3322 50%,#0a1a0a 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.1),0 1px 2px rgba(0,0,0,0.6);
+  color:#244}
+.dev-btn.r-on{background:radial-gradient(ellipse at 30% 20%,#ffaaaa 0%,#ee2222 50%,#330000 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.3),0 0 8px #ff3030,0 1px 2px rgba(0,0,0,0.6);
+  color:#000}
+.dev-btn.r-off{background:radial-gradient(ellipse at 30% 20%,#664444 0%,#3a1212 50%,#1a0808 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.1),0 1px 2px rgba(0,0,0,0.6);
+  color:#422}
+.dev-btn.o-on{background:radial-gradient(ellipse at 30% 20%,#ffdd99 0%,#ff8800 50%,#552200 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.3),0 0 8px #ff8800,0 1px 2px rgba(0,0,0,0.6);
+  color:#000}
+.dev-btn.y-on{background:radial-gradient(ellipse at 30% 20%,#ffff77 0%,#cccc00 50%,#444400 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.3),0 0 6px #cccc00,0 1px 2px rgba(0,0,0,0.6);
+  color:#000}
+/* Mute-mode states: every button shows a uniform "muted" indicator. */
+.dev-btn.mute-hard{background:radial-gradient(ellipse at 30% 20%,#993333 0%,#5a1818 50%,#1f0808 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),0 0 4px #aa2222,0 1px 2px rgba(0,0,0,0.6);
+  color:#933}
+.dev-btn.mute-fade{background:radial-gradient(ellipse at 30% 20%,#996633 0%,#5a3318 50%,#1f1308 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),0 0 4px #aa6622,0 1px 2px rgba(0,0,0,0.6);
+  color:#a73;
+  animation:mute-fade-pulse 1.6s ease-in-out infinite}
+@keyframes mute-fade-pulse{
+  0%,100%{box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),0 0 4px #aa6622,0 1px 2px rgba(0,0,0,0.6)}
+  50%   {box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),0 0 1px #aa6622,0 1px 2px rgba(0,0,0,0.6)}
+}
+
+/* Right side: jack + corner tag */
+.dev-jack{grid-column:3;grid-row:1;display:flex;align-items:center;
+  justify-content:center;flex-direction:column;gap:6px;padding-top:4px}
+.dev-jack-circle{width:34px;height:34px;border-radius:50%;
+  background:radial-gradient(circle at 35% 30%,#777 0%,#333 50%,#0a0a0a 100%);
+  border:2px solid #111;
+  box-shadow:inset 0 -2px 4px rgba(0,0,0,0.6)}
+.dev-jack-lbl{font-size:8px;color:#aaa;letter-spacing:0.5px;text-align:center;line-height:1.2}
+.dev-corner-tag{grid-column:3;grid-row:2;text-align:center;font-size:14px;
+  font-weight:bold;color:#ddd;font-family:'Helvetica',Arial;letter-spacing:1px;
+  margin-top:6px;font-style:italic}
+
+/* Legend */
+.dev-legend{width:100%;max-width:920px;background:var(--bg2);
+  border:1px solid var(--bd);border-radius:3px;padding:14px 18px;
+  font-size:11px;color:#aaa}
+.dev-legend-title{color:var(--acc);font-size:10px;letter-spacing:1.5px;
+  text-transform:uppercase;font-weight:bold;margin-bottom:8px;
+  border-bottom:1px solid #2a2a2a;padding-bottom:5px}
+.dev-legend-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px 16px}
+.dev-legend-grid em{color:#666;font-style:normal;font-size:10px}
+.lg-dot{display:inline-block;width:10px;height:10px;border-radius:50%;
+  vertical-align:middle;margin-right:6px;border:1px solid #000}
+</style>
+</head>
+<body>
+
+<div class="hdr">
+  <div class="hdr-title">LR Series Editor — FAMC Liquid Router A-16</div>
+  <div id="banner" style="display:none;flex:1;text-align:right;padding-right:10px;
+       font-size:11px;font-weight:bold;"></div>
+</div>
+
+<!-- Glossy toolbar: file ops, presets, loops, xfer, connect -->
+<div class="tb">
+  <div class="tbt" onclick="openJSON()"><div class="ic">📂</div>Open</div>
+  <div class="tbt" onclick="saveJSON()"><div class="ic">💾</div>Save</div>
+  <div class="tbt grn" onclick="document.getElementById('fi-syx').click()" title="Load a .syx dump file"><div class="ic">📦</div>Backup</div>
+  <div class="tsep"></div>
+  <div class="tbt red" onclick="clearPreset()"><div class="ic">✕</div>Clear Settings</div>
+  <div class="tbt red" onclick="showPanel('settings');scrollToCard('card-identity')"><div class="ic">▣</div>Presets</div>
+  <div class="tbt red" onclick="showPanel('loopdefs')"><div class="ic">⟲</div>Define Loops</div>
+  <div class="tbt red" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
+  <div class="tsep"></div>
+  <div class="tbt" onclick="getFromDevice()"><div class="ic">⬇</div>Get from LR</div>
+  <div class="tbt" onclick="sendPreset()"><div class="ic">⬆</div>Send to LR</div>
+  <div class="tsep"></div>
+  <div class="tbt" onclick="restoreAll()" title="Sync all from loaded dump"><div class="ic">🔄</div>Sync</div>
+  <div class="tbt red" onclick="connectMidi()"><div class="ic">🔌</div>Connect</div>
+  <!-- Hidden file inputs -->
+  <input type="file" id="fi-json" accept=".json" style="display:none" onchange="onJSONFile(this)">
+  <input type="file" id="fi-syx"  accept=".syx"  style="display:none" onchange="onSYXFile(this)">
+</div>
+
+<!-- LCD preset display -->
+<div class="lcd-row">
+  <div class="lcd">
+    <div class="pnum" id="d-num">001</div>
+    <div class="pname-disp" id="d-name">[ — ]
+[ — ]</div>
+  </div>
+  <div class="lcd-meta">
+    <div class="conn-ind">
+      <div class="led" id="led"></div>
+      <span class="conn-lbl" id="conn-lbl">not connected</span>
+    </div>
+    <div id="dump-status">no dump loaded</div>
+    <div id="mode-indicator" style="color:#557755">Mode: —</div>
+  </div>
+  <div class="lr-badge">
+    <div class="n">LR</div>
+    <div class="s">Liquid Router</div>
+  </div>
+</div>
+
+<div class="body">
+
+<!-- Left sidebar: panel tabs -->
+<div class="sb">
+  <div class="sbt" id="sb-device" onclick="showPanel('device')">
+    <div class="si">🖥</div>Device
+  </div>
+  <div class="sbt act" id="sb-settings" onclick="showPanel('settings')">
+    <div class="si">⚙</div>Settings
+  </div>
+  <div class="sbt" id="sb-trim" onclick="showPanel('trim')">
+    <div class="si">🎚</div>Trim
+  </div>
+  <div class="sbt" id="sb-gain" onclick="showPanel('gain')">
+    <div class="si">📊</div>Gain
+  </div>
+  <div class="sbt" id="sb-routes" onclick="showPanel('routes')">
+    <div class="si">🔌</div>Routes
+  </div>
+  <div class="sbt" id="sb-loopdefs" onclick="showPanel('loopdefs')">
+    <div class="si">⟲</div>Loops
+  </div>
+  <div class="sbt" id="sb-log" onclick="showPanel('log')" style="margin-top:auto">
+    <div class="si">📜</div>Log
+  </div>
+</div>
+
+<div class="main">
+
+<!-- Preset tabs row (shared across all panels) -->
+<div class="ptabs" id="ptabs"></div>
+
+<!-- ============================================================================
+     Device panel — skeumorphic render of the LR A-16 front panel,
+     mirroring the current preset's button states in real time.
+============================================================================ -->
+<div id="pnl-device" class="pv">
+  <div class="dev-wrap">
+    <div class="dev-rack">
+      <div class="rack-ear left"></div>
+      <div class="rack-ear right"></div>
+      <div class="dev-front">
+        <div class="dev-lcd">
+          <div class="dev-lcd-l1" id="dev-lcd-l1">Liquid - Router</div>
+          <div class="dev-lcd-l2" id="dev-lcd-l2">Model A16  v1.10</div>
+        </div>
+        <div class="dev-brand">Liquid Router <b>F<span style="font-size:140%">A</span>MC</b></div>
+        <div class="dev-buttons" id="dev-buttons"></div>
+        <div class="dev-blabels">
+          <div style="grid-column:1/span 2">menu</div>
+          <div style="grid-column:3/span 2">clear copy</div>
+          <div style="grid-column:5/span 2">select preset</div>
+          <div style="grid-column:7/span 2">mode</div>
+          <div style="grid-column:9/span 2">route mixer</div>
+          <div style="grid-column:11/span 2">gain</div>
+          <div style="grid-column:13/span 2">trim</div>
+          <div style="grid-column:15/span 2">amp chan switch</div>
+        </div>
+        <div class="dev-jack">
+          <div class="dev-jack-circle"></div>
+          <div class="dev-jack-lbl">CHAN 1<br>INPUT</div>
+        </div>
+        <div class="dev-corner-tag">A16</div>
+      </div>
+    </div>
+    <div class="dev-legend">
+      <div class="dev-legend-title">Button colour key</div>
+      <div class="dev-legend-grid">
+        <div><span class="lg-dot" style="background:#00ff44;box-shadow:0 0 6px #00ff44"></span> Loop active (Group 1)</div>
+        <div><span class="lg-dot" style="background:#226622"></span> Loop bypassed (Group 1)</div>
+        <div><span class="lg-dot" style="background:#ff3030;box-shadow:0 0 6px #ff3030"></span> Loop active (Group 2) <em>or</em> Mix-Route input</div>
+        <div><span class="lg-dot" style="background:#662222"></span> Loop bypassed (Group 2) <em>or</em> Mix-Route bypassed input</div>
+        <div><span class="lg-dot" style="background:#ff8800;box-shadow:0 0 6px #ff8800"></span> Mix-Route both in & out active</div>
+        <div><span class="lg-dot" style="background:#222"></span> Slot empty / channel unused</div>
+        <div><span class="lg-dot" style="background:#993333"></span> Hard Mute (all channels muted)</div>
+        <div><span class="lg-dot" style="background:#996633"></span> Fade Mute (pulsing — fading to silence)</div>
+      </div>
+      <div class="dev-legend-title" style="margin-top:14px">LCD</div>
+      <div style="font-size:10px;color:#888">Mirrors the current preset's number, full name and nick name.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Settings panel — Preset Mode, Unbuffered Wiring, AMP Switch Overrides,
+     Group 1/2 Loop Sequences, plus MIDI Connection, SysEx, Names.
+============================================================================ -->
+<div id="pnl-settings" class="pv act">
+
+  <!-- Preset identity row -->
+  <div class="card" id="card-identity">
+    <div class="ct">Preset Identity · #<span id="pi-num">001</span></div>
+    <div class="preset-id-card">
+      <div class="num-big" id="pi-big">001</div>
+      <div><label>Full Name (14 ch)</label>
+        <input type="text" class="nm" id="pp-name" maxlength="14" placeholder="(unloaded)" onchange="markDirty()"></div>
+      <div><label>Nick Name (8 ch)</label>
+        <input type="text" class="nk" id="pp-nick" maxlength="8" placeholder="—" onchange="markDirty()"></div>
+    </div>
+  </div>
+
+  <div class="f2">
+    <!-- Preset Mode + AMP Overrides -->
+    <div class="card">
+      <div class="ct">Preset Mode</div>
+      <div class="mode-sel">
+        <label title="Mode byte at preset slot +0x38. Transmitted with Send to LR.">Mode</label>
+        <select id="pp-mode" onchange="markDirty()">
+          <option value="loop">Loop / Switcher</option>
+          <option value="route">Mix / Route</option>
+          <option value="fade">Fade Mute</option>
+          <option value="hard">Hard Mute</option>
+        </select>
+      </div>
+      <div style="margin-top:12px"><label>AMP Switch Overrides</label></div>
+      <div class="amp-row"><div class="lbl">#1</div>
+        <div class="amp-sel">
+          <div class="amp" onclick="setAmp(0,0)" id="amp1-0" title="Do Nothing">NONE</div>
+          <div class="amp" onclick="setAmp(0,1)" id="amp1-1" title="Force ON/OFF state 1">FORCE 1</div>
+          <div class="amp" onclick="setAmp(0,2)" id="amp1-2" title="Force ON/OFF state 2">FORCE 2</div>
+        </div></div>
+      <div class="amp-row"><div class="lbl">#2</div>
+        <div class="amp-sel">
+          <div class="amp" onclick="setAmp(1,0)" id="amp2-0">NONE</div>
+          <div class="amp" onclick="setAmp(1,1)" id="amp2-1">FORCE 1</div>
+          <div class="amp" onclick="setAmp(1,2)" id="amp2-2">FORCE 2</div>
+        </div></div>
+      <div class="amp-row"><div class="lbl">#3</div>
+        <div class="amp-sel">
+          <div class="amp" onclick="setAmp(2,0)" id="amp3-0">NONE</div>
+          <div class="amp" onclick="setAmp(2,1)" id="amp3-1">FORCE 1</div>
+          <div class="amp" onclick="setAmp(2,2)" id="amp3-2">FORCE 2</div>
+        </div></div>
+      <div class="amp-row"><div class="lbl">#4</div>
+        <div class="amp-sel">
+          <div class="amp" onclick="setAmp(3,0)" id="amp4-0">NONE</div>
+          <div class="amp" onclick="setAmp(3,1)" id="amp4-1">FORCE 1</div>
+          <div class="amp" onclick="setAmp(3,2)" id="amp4-2">FORCE 2</div>
+        </div></div>
+    </div>
+
+    <!-- Global Unbuffered Wiring Ties — editable + transmits on change -->
+    <div class="card">
+      <div class="ct">Unbuffered Wiring Ties (Global)</div>
+      <p style="color:#666;font-size:10px;margin-bottom:8px">
+        Hardware-wide unbuffered jumpers. Changes transmit immediately to the
+        device (single cmd=0x0E global record, ~512 bytes).
+      </p>
+      <div class="wire-row"><div class="wire-lbl">Front 1 &lt;&gt; Rear 1</div>
+        <select id="tie-front_rear" onchange="saveTies()">
+          <option value="0">NO</option><option value="1">YES</option>
+        </select></div>
+      <div class="wire-row"><div class="wire-lbl">Return 1 &lt;&gt; Return 2</div>
+        <select id="tie-in1_in2" onchange="saveTies()">
+          <option value="0">NO</option><option value="1">YES</option>
+        </select></div>
+      <div class="wire-row"><div class="wire-lbl">Return 1 &lt;&gt; Send 2</div>
+        <select id="tie-in1_out2" onchange="saveTies()">
+          <option value="0">NO</option><option value="1">YES</option>
+        </select></div>
+      <div class="wire-row"><div class="wire-lbl">Return 2 &lt;&gt; Send 3</div>
+        <select id="tie-in2_out3" onchange="saveTies()">
+          <option value="0">NO</option><option value="1">YES</option>
+        </select></div>
+      <div id="tie-status" style="font-size:10px;color:#666;margin-top:6px"></div>
+    </div>
+  </div>
+
+  <!-- Group 1 + Group 2 Loop Sequences — 16 slots each, read-only for now -->
+  <div class="f2">
+    <div class="card">
+      <div class="ct">Group 1 Loop Sequence</div>
+      <table class="tbl"><thead><tr>
+        <th>Slot</th><th>Loop Assignment</th><th>Init State</th><th>Spill</th>
+      </tr></thead><tbody id="grp1-rows"></tbody></table>
+      <p style="color:#666;font-size:10px;margin-top:6px">
+        Slot 1 of each group is treated as the input/source by the LR firmware
+        (per manual p.17 "GTR in" convention) and always loads as bypassed on
+        the device, regardless of init state here. Press the slot-1 button on
+        the device to activate it after a preset change.
+      </p>
+    </div>
+    <div class="card">
+      <div class="ct">Group 2 Loop Sequence</div>
+      <table class="tbl"><thead><tr>
+        <th>Slot</th><th>Loop Assignment</th><th>Init State</th><th>Spill</th>
+      </tr></thead><tbody id="grp2-rows"></tbody></table>
+      <p style="color:#666;font-size:10px;margin-top:6px">
+        Same slot-1 firmware behaviour as Group 1.
+      </p>
+    </div>
+  </div>
+
+  <!-- MIDI + SysEx + Names, each its own card -->
+  <div class="card">
+    <div class="ct">USB Direct Connection &nbsp;<span style="color:#cc8844">(read-only)</span></div>
+    <div class="f2">
+      <div><label>MIDI OUT → LR MIDI IN</label><select id="sel-out"></select></div>
+      <div><label>MIDI IN ← LR MIDI OUT</label><select id="sel-in"></select></div>
+    </div>
+    <div class="fg" style="margin-top:8px">
+      <button class="btn g" onclick="connectMidi()">⚡ Connect</button>
+      <button class="btn"   onclick="loadPorts()">↺ Refresh Ports</button>
+      <span id="midi-status" style="color:#666;font-size:10px;margin-left:8px"></span>
+    </div>
+    <p style="color:#666;font-size:10px;margin-top:8px">
+      USB MIDI interface IN ← LR MIDI OUT &nbsp;|&nbsp; OUT → LR MIDI IN<br>
+      <b style="color:#999">If your interface wasn't plugged in at startup,</b> click ↺ Refresh Ports.
+    </p>
+  </div>
+
+  <div class="card">
+    <div class="ct">Load SysEx Dump</div>
+    <p style="color:#666;font-size:10px;margin-bottom:8px">
+      Required before sending presets to device.<br>
+      To dump from LR: <b style="color:#999">Menu → Utility → Full MIDI Dump</b>
+    </p>
+    <div class="fg">
+      <button class="btn g" onclick="document.getElementById('fi-syx').click()">📂 Browse .syx…</button>
+      <button class="btn r" onclick="restoreAll()">⬆ Restore All to LR</button>
+      <button class="btn"   onclick="clearDump()">🗑 Clear</button>
+    </div>
+    <div id="syx-status" style="font-size:10px;color:#666;margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <div class="ct">Global Names · Preset Names / Return / Send Channels</div>
+    <label>Preset Names (256)</label>
+    <div id="ng-preset" class="name-grid"></div>
+    <label>Input / Return Names (16)</label>
+    <div id="ng-chan" class="name-grid"></div>
+    <label>Output / Send Names (16)</label>
+    <div id="ng-out" class="name-grid"></div>
+    <button class="btn g" onclick="saveNames()" style="margin-top:6px">💾 Save Names</button>
+  </div>
+
+  <div class="card">
+    <div class="ct">Raw SysEx</div>
+    <textarea id="raw-hex" placeholder="F0 00 00 7A ..."></textarea>
+    <div class="fg" style="margin-top:6px">
+      <button class="btn g" onclick="sendRaw()">▶ Send</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Trim panel — 16 vertical faders (ch 1-2 hardware-disabled per manual)
+============================================================================ -->
+<div id="pnl-trim" class="pv">
+  <div class="mixer">
+    <div class="mx-title">RETURN (input) TRIM  ·  Channels 3–16</div>
+    <div class="mx-strips" id="trim-strips"></div>
+    <div class="fg" style="justify-content:center;margin-top:16px;gap:12px">
+      <button class="btn"   onclick="discardEdits()">↺ Revert</button>
+      <button class="btn g" onclick="sendPreset()">⬆ Send to LR</button>
+      <span id="unsaved-trim" style="color:#ffcc00;font-weight:bold"></span>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Gain panel — 8 vertical faders for ch 7-14 only (hardware limit)
+============================================================================ -->
+<div id="pnl-gain" class="pv">
+  <div class="mixer">
+    <div class="mx-title">SEND (output) GAIN  ·  Channels 7–14</div>
+    <div class="mx-strips" id="gain-strips"></div>
+    <div class="fg" style="justify-content:center;margin-top:16px;gap:12px">
+      <button class="btn"   onclick="discardEdits()">↺ Revert</button>
+      <button class="btn g" onclick="sendPreset()">⬆ Send to LR</button>
+      <span id="unsaved-gain" style="color:#ffcc00;font-weight:bold"></span>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Routes panel — patch bay with jacks + cables
+============================================================================ -->
+<div id="pnl-routes" class="pv" style="padding:0;display:none;flex-direction:column">
+  <div class="cbar">
+    <button class="cbt" onclick="clearAll()">Clear All</button>
+    <button class="cbt" onclick="make1to1()">1:1</button>
+    <button class="cbt" onclick="copyConns()">Copy</button>
+    <button class="cbt" onclick="pasteConns()">Paste</button>
+    <button class="cbt" onclick="discardEdits()" title="Revert to last loaded values">↺ Revert</button>
+    <div style="flex:1"></div>
+    <span id="unsaved" style="color:#ffcc00;font-weight:bold"></span>
+    <button class="cbt g" onclick="sendPreset()">⬆ Send to LR</button>
+    <button class="cbt b" onclick="getFromDevice()">⬇ Get from LR</button>
+  </div>
+  <div class="route-wrap">
+    <div class="route-area" id="rarea">
+      <svg id="rsvg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div class="jcol" id="jleft"><div class="jch">← INPUTS / RETURNS</div></div>
+      <div class="midcvs"></div>
+      <div class="jcol rc" id="jright"><div class="jch" style="text-align:right">OUTPUTS / SENDS →</div></div>
+    </div>
+    <div class="sbar">
+      <div>Preset: <span class="sv" id="sb-p">—</span></div>
+      <div>Active outs: <span class="sv" id="sb-a">0</span></div>
+      <div>Connections: <span class="sv" id="sb-c">0</span></div>
+      <div style="flex:1"></div>
+      <div id="sb-msg" style="color:#555">Drag INPUT → OUTPUT to connect · click cable to remove</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Define Loops panel — 30 loop definitions with name/nick/spill/channel
+============================================================================ -->
+<div id="pnl-loopdefs" class="pv">
+  <div class="card">
+    <div class="ct">Loop Definitions (30)</div>
+    <p style="color:#888;font-size:10px;margin-bottom:10px">
+      Each definition pairs a SEND (output) with a RETURN (input) channel. On
+      the A-16 firmware the Send and Return channels are linked — editing one
+      auto-updates the other. Spill keeps the loop's audio flowing when the
+      slot is bypassed in a group.
+    </p>
+    <table class="tbl" id="loopdefs-tbl">
+      <thead><tr>
+        <th>#</th><th>Full Name (14)</th><th>Nick (8)</th>
+        <th>Channel</th><th>Spill</th><th style="width:80px">Send</th>
+      </tr></thead>
+      <tbody id="loopdefs-rows"></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ============================================================================
+     Log panel
+============================================================================ -->
+<div id="pnl-log" class="pv">
+  <div class="card">
+    <div class="ct">Activity Log
+      <button class="btn" style="padding:1px 6px;margin-left:8px" onclick="clearLog()">Clear</button>
+    </div>
+    <div id="logw" class="logw"></div>
+  </div>
+</div>
+
+</div><!-- main -->
+</div><!-- body -->
+
+<script>
+const sock = io();
+let preset = 0;                // current preset index 0-255
+let conns  = [];               // [{in_ch,out_ch,color}]
+let copied = null;
+let drag   = null;
+let midiOK = false;
+let names  = {preset:Array.from({length:256},(_,i)=>'Preset '+(i+1)),
+              chan:['GTR IN',...Array.from({length:15},(_,i)=>'Return '+(i+2))],
+              out:Array.from({length:16},(_,i)=>'Send '+(i+1))};
+let jsonCache = [];   // loaded from JSON file: [{connections,gains},...]
+
+// Per-preset fields (loaded from /api/preset/<idx>)
+let pstate = {
+  name_full:'', name_nick:'', mode:'loop',
+  trim: Array(16).fill(0),
+  gains: Array(16).fill(112),
+  amps: Array(4).fill(0),
+  loaded:false
+};
+// In-memory cache of unsaved edits per preset: { idx -> {conns, pstate} }
+// Persists when user navigates between preset tabs.
+let dirtyCache = {};
+
+function snapshotCurrent(){
+  // Capture any text inputs back into pstate before stashing
+  const nm = document.getElementById('pp-name');
+  const nk = document.getElementById('pp-nick');
+  const md = document.getElementById('pp-mode');
+  if(nm) pstate.name_full = nm.value;
+  if(nk) pstate.name_nick = nk.value;
+  if(md) pstate.mode      = md.value;
+  return {
+    conns: conns.map(c=>({in_ch:c.in_ch, out_ch:c.out_ch, color:c.color})),
+    pstate: JSON.parse(JSON.stringify(pstate))
+  };
+}
+
+const COLORS=['#00cc44','#ff6600','#4488ff','#ffcc00','#cc44cc','#00cccc',
+              '#ff4444','#88cc00','#ff88cc','#8888ff','#ccaa00','#00aa88',
+              '#ff8800','#8844cc','#44aacc','#cc8844'];
+
+// ── Socket ────────────────────────────────────────────────────────────────────
+sock.on('rx', d => {
+  msg(`RX preset ${d.preset+1}`,'#ffcc00',3000);
+  if(d.preset === preset) setTimeout(loadPreset,300);
+  refreshLog();
+});
+
+sock.on('restore_progress', d => {
+  if(d.phase === 'start'){
+    showBanner(`⏳ Restoring all — 0 / ${d.total} messages…`, '#ffcc00');
+  } else if(d.phase === 'progress'){
+    const pct = Math.round(d.sent * 100 / d.total);
+    showBanner(`⏳ Restoring all — ${d.sent} / ${d.total} (${pct}%)`, '#ffcc00');
+  } else if(d.phase === 'done'){
+    showBanner(`✓ Restore complete — ${d.sent} messages sent to device`,
+               '#44cc44', 6000);
+    // Discard any stale in-memory edits and re-sync the view with the
+    // (now-restored) server state
+    dirtyCache = {};
+    // Reload preset names from the server's immutable dump
+    fetch('/api/names').then(r=>r.json()).then(n=>{
+      if(n.preset && n.preset.length) names.preset=n.preset;
+      if(n.chan   && n.chan.length)   names.chan  =n.chan;
+      if(n.out    && n.out.length)    names.out   =n.out;
+      buildTabs(); buildNameInputs(); loadPreset();
+    });
+  } else if(d.phase === 'error'){
+    showBanner(`✗ Restore failed: ${d.error||'unknown'}`, '#cc4444', 8000);
+  }
+});
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+async function init() {
+  // Load names from server
+  try {
+    const n = await fetch('/api/names').then(r=>r.json());
+    if(n.preset && n.preset.length) names.preset = n.preset;
+    if(n.chan   && n.chan.length)   names.chan    = n.chan;
+    if(n.out    && n.out.length)    names.out     = n.out;
+  } catch(e) {}
+
+  // Load loop definitions if a dump is already in the server's memory
+  try {
+    const l = await fetch('/api/loopdefs').then(r=>r.json());
+    if(l.loopdefs && l.loopdefs.length) loopdefs = l.loopdefs;
+  } catch(e) {}
+
+  // Populate global tie dropdowns from any loaded dump
+  await loadTies();
+
+  buildTabs();
+  buildNameInputs();
+  await loadPorts();
+  await loadPreset();
+  setInterval(refreshLog, 6000);
+}
+
+// ── Panels ────────────────────────────────────────────────────────────────────
+function showPanel(name) {
+  const panels = ['routes','settings','log','trim','gain','loopdefs','device'];
+  panels.forEach(p => {
+    const pnl = document.getElementById('pnl-'+p);
+    const sbt = document.getElementById('sb-'+p);
+    if(pnl){ pnl.classList.remove('act'); pnl.style.display='none'; }
+    if(sbt) sbt.classList.remove('act');
+  });
+  const target = document.getElementById('pnl-'+name);
+  const sbTarget = document.getElementById('sb-'+name);
+  if(target){
+    target.classList.add('act');
+    if(name==='routes')       target.style.display='flex';
+    else if(name==='trim'||name==='gain') target.style.display='flex';
+    else                      target.style.display='block';
+  }
+  if(sbTarget) sbTarget.classList.add('act');
+  // Auto-refresh ports when Settings opens (catches hot-plugged devices)
+  if(name==='settings') loadPorts();
+  // Redraw cables when Routes opens (SVG needs visible container)
+  if(name==='routes') setTimeout(drawCables, 30);
+  // Re-render mixers when opening Trim/Gain (fader heights may need layout)
+  if(name==='trim') renderMixer('trim');
+  if(name==='gain') renderMixer('gain');
+  if(name==='loopdefs') renderLoopDefsPanel();
+  if(name==='device') renderDevice();
+}
+
+function scrollToCard(id){
+  // After showPanel changes display, wait a tick for layout to settle then scroll
+  setTimeout(()=>{
+    const el = document.getElementById(id);
+    if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
+  }, 30);
+}
+
+// ── Preset tabs ───────────────────────────────────────────────────────────────
+function buildTabs() {
+  const c = document.getElementById('ptabs');
+  c.innerHTML = '';
+  for(let i=0;i<256;i++){
+    const b = document.createElement('div');
+    const dirty = !!dirtyCache[i];
+    b.className = 'ptab' + (i===preset?' act':'') + (dirty?' dirty':'');
+    b.textContent = (dirty?'● ':'')
+      + (i+1).toString().padStart(3,'0') + ' ' + (names.preset[i]||'P'+(i+1));
+    b.onclick = (()=>{const idx=i; return ()=>switchPreset(idx);})();
+    c.appendChild(b);
+  }
+  updateDisp();
+}
+
+function switchPreset(idx){
+  if(idx === preset) return;
+  // Stash current preset's state before leaving
+  dirtyCache[preset] = snapshotCurrent();
+  preset = idx;
+  buildTabs();
+  loadPreset();
+  updateDisp();
+}
+
+function updateDisp(){
+  const num = (preset+1).toString().padStart(3,'0');
+  const full = (pstate.name_full || names.preset[preset] || 'Preset '+(preset+1));
+  const nick = (pstate.name_nick || '');
+  const lcdNum = document.getElementById('d-num');
+  const lcdName = document.getElementById('d-name');
+  const sbP = document.getElementById('sb-p');
+  const piNum = document.getElementById('pi-num');
+  const piBig = document.getElementById('pi-big');
+  const modeInd = document.getElementById('mode-indicator');
+  if(lcdNum) lcdNum.textContent = num;
+  // LCD shows two lines: [ full ] / [ nick ] (matching device style)
+  if(lcdName){
+    lcdName.textContent = `[${full.padEnd(14,' ').slice(0,14)}]\n[${nick.padEnd(8,' ').slice(0,8)}]`;
+  }
+  if(sbP) sbP.textContent = full;
+  if(piNum) piNum.textContent = num;
+  if(piBig) piBig.textContent = num;
+  if(modeInd){
+    const labels = {loop:'Loop / Switcher', route:'Mix / Route',
+                    fade:'Fade Mute', hard:'Hard Mute', unknown:'(not decoded)'};
+    modeInd.textContent = 'Mode: ' + (labels[pstate.mode] || '—');
+  }
+}
+
+// ── MIDI ──────────────────────────────────────────────────────────────────────
+async function loadPorts(){
+  const d = await fetch('/api/ports').then(r=>r.json());
+  ['sel-out','sel-in'].forEach((id,side)=>{
+    const s=document.getElementById(id);
+    const list = side?d.in:d.out;
+    s.innerHTML='<option value="">'+
+      (list.length ? `-- ${side?'IN':'OUT'} (${list.length} found) --`
+                   : `-- NO ${side?'IN':'OUT'} PORTS (plug in device and click Refresh) --`)
+      +'</option>';
+    list.forEach(p=>{
+      const label = p.name || `Port ${p.id} (name unavailable)`;
+      const o=new Option(`[${p.id}] ${label}`, p.id); s.add(o);
+      if(p.name && /usb.*midi|midi.*usb/i.test(p.name)) s.value=p.id;
+    });
+  });
+  const statusEl = document.getElementById('midi-status');
+  if(statusEl){
+    statusEl.textContent = `Detected: ${d.out.length} OUT, ${d.in.length} IN ports`;
+    statusEl.style.color = (d.out.length && d.in.length) ? '#44cc44' : '#cc8844';
+  }
+}
+
+async function connectMidi(){
+  document.getElementById('conn-lbl').textContent='connecting…';
+  const r=await fetch('/api/connect',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).then(r=>r.json());
+  midiOK=r.out!==false;
+  document.getElementById('led').className='led'+(midiOK?' on':'');
+  document.getElementById('conn-lbl').textContent=midiOK?('connected — '+(r.loaded||0)+' presets'):'not connected';
+  document.getElementById('conn-lbl').style.color=midiOK?'#44cc44':'#556655';
+  if(midiOK){
+    // USB connect also pulled & decoded the whole dump — refresh names, tabs, preset.
+    try{
+      const n=await fetch('/api/names').then(r=>r.json());
+      if(n.preset && n.preset.length) names.preset=n.preset;
+      buildTabs(); buildNameInputs();
+    }catch(e){}
+    dirtyCache={};
+    await loadPreset();
+    if(typeof msg==='function') msg('✓ Read '+(r.loaded||0)+' presets over USB','#44cc44',3000);
+  } else {
+    alert('USB connect failed: '+(r.error||'unknown')+
+          '\n\nCheck: Router plugged in via USB-B, powered on, on its normal screen (press [sel] to exit Editor Mode).');
+  }
+  refreshLog();
+}
+
+// ── Load preset ───────────────────────────────────────────────────────────────
+async function loadPreset(){
+  // If this preset has unsaved edits in the dirty cache, restore them
+  // instead of re-fetching from the server (which would clobber them).
+  if(dirtyCache[preset]){
+    const snap = dirtyCache[preset];
+    conns = snap.conns.map(c=>({...c}));
+    pstate = JSON.parse(JSON.stringify(snap.pstate));
+    renderProps();
+    buildJacks();
+    document.getElementById('sb-c').textContent=conns.length;
+    document.getElementById('sb-a').textContent=new Set(conns.map(c=>c.out_ch)).size;
+    msg('⚠ Unsaved edits restored','#ffcc00',2500);
+    updateDisp();
+    return;
+  }
+
+  const d=await fetch('/api/preset/'+preset).then(r=>r.json());
+  let c=d.connections||[];
+  // Fall back to JSON cache if no SysEx data
+  if(!c.length && jsonCache[preset] && jsonCache[preset].connections)
+    c=jsonCache[preset].connections;
+  conns=c.map(c2=>({in_ch:c2[0],out_ch:c2[1],color:COLORS[(c2[0]-1)%COLORS.length]}));
+
+  // Populate preset-properties state
+  const emptyGroup = Array.from({length:16},()=>({loop:0,init:'on'}));
+  pstate = {
+    name_full: d.name_full || '',
+    name_nick: d.name_nick || '',
+    mode:      d.mode || 'loop',
+    trim:      (d.trim  && d.trim.length===16)  ? d.trim.slice()  : Array(16).fill(0),
+    gains:     (d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(112),
+    amps:      (d.amps  && d.amps.length===4)   ? d.amps.slice()  : Array(4).fill(0),
+    loop_g1:   (d.loop_g1 && d.loop_g1.length===16) ? d.loop_g1.map(s=>({...s})) : emptyGroup.map(s=>({...s})),
+    loop_g2:   (d.loop_g2 && d.loop_g2.length===16) ? d.loop_g2.map(s=>({...s})) : emptyGroup.map(s=>({...s})),
+    loaded:    !!d.loaded
+  };
+  // Sync cached editor name from decoded sysex name if available
+  if(pstate.loaded && pstate.name_full){ names.preset[preset] = pstate.name_full; }
+  renderProps();
+
+  buildJacks();
+  document.getElementById('sb-c').textContent=conns.length;
+  document.getElementById('sb-a').textContent=new Set(conns.map(c=>c.out_ch)).size;
+  document.getElementById('unsaved').textContent='';
+  updateDisp();
+}
+
+// ── Preset properties UI ──────────────────────────────────────────────────────
+// Hardware manual constraints:
+//   Trim pots are physical on channels 3..16 only (ch 1-2 have none)
+//   Gain pots are physical on channels 7..14 only (ch 1-6, 15-16 have none)
+// We render faders for every channel but disable the ones that have no
+// corresponding hardware knob (their values have no effect).
+const TRIM_CHANS = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+const TRIM_HW_CHANS = new Set([3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+const GAIN_HW_CHANS = [7,8,9,10,11,12,13,14];
+
+function renderProps(){
+  const nmEl = document.getElementById('pp-name');
+  const nkEl = document.getElementById('pp-nick');
+  const mdEl = document.getElementById('pp-mode');
+  if(nmEl) nmEl.value = pstate.name_full;
+  if(nkEl) nkEl.value = pstate.name_nick;
+  if(mdEl) mdEl.value = pstate.mode;
+  renderAmpButtons();
+  renderLoopGroups();
+  renderMixer('trim');
+  renderMixer('gain');
+  renderDevice();
+}
+
+function renderAmpButtons(){
+  // Four rows, each with 3 exclusive selection buttons (NONE / FORCE 1 / FORCE 2)
+  [0,1,2,3].forEach(i=>{
+    const val = pstate.amps[i] | 0;
+    for(let v=0; v<3; v++){
+      const btn = document.getElementById(`amp${i+1}-${v}`);
+      if(btn) btn.classList.toggle('on', val === v);
+    }
+  });
+}
+
+function setAmp(i, v){
+  pstate.amps[i] = v | 0;
+  renderAmpButtons();
+  markDirty();
+}
+
+// Cache of 30 loop definitions (decoded from global section of loaded dump)
+let loopdefs = [];
+
+function loopOptionsHtml(selected){
+  // <option> list for a loop dropdown: DISABLE + 30 loops with their names
+  let h = `<option value="0"${selected===0?' selected':''}>DISABLE</option>`;
+  for(let i=1; i<=30; i++){
+    const name = (loopdefs[i-1] && loopdefs[i-1].full_name) || `Loop #${i.toString().padStart(3,'0')}`;
+    h += `<option value="${i}"${selected===i?' selected':''}>${i.toString().padStart(2,'0')}|${name}</option>`;
+  }
+  return h;
+}
+
+function renderLoopGroups(){
+  [['grp1-rows','loop_g1'], ['grp2-rows','loop_g2']].forEach(([id, key])=>{
+    const tb = document.getElementById(id);
+    if(!tb) return;
+    tb.innerHTML = '';
+    const slots = pstate[key] || [];
+    slots.forEach((slot, idx)=>{
+      const s = idx + 1;
+      const loop = slot.loop | 0;
+      const init = slot.init || 'on';
+      const spill = (loop > 0 && loopdefs[loop-1]) ? loopdefs[loop-1].spill : false;
+      const canSpill = (loop > 0);  // only meaningful for assigned slots
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${s.toString().padStart(2,'0')}</td>
+        <td><select onchange="setLoopSlot('${key}',${idx},'loop',this.value)">
+          ${loopOptionsHtml(loop)}
+        </select></td>
+        <td><select onchange="setLoopSlot('${key}',${idx},'init',this.value)">
+          <option value="on"${init==='on'?' selected':''}>ON</option>
+          <option value="off"${init==='off'?' selected':''}>OFF</option>
+        </select></td>
+        <td>${canSpill ? `<select onchange="setSlotSpill(${loop},this.value)"
+               title="Spill is per-loop-def; changing here updates the loop definition (auto-sent to device).">
+            <option value="0"${!spill?' selected':''}>NO</option>
+            <option value="1"${spill?' selected':''}>YES</option>
+          </select>`
+          : `<span class="st-off">—</span>`}</td>`;
+      tb.appendChild(tr);
+    });
+  });
+}
+
+function setLoopSlot(groupKey, idx, field, value){
+  if(!pstate[groupKey]) return;
+  if(field === 'loop') pstate[groupKey][idx].loop = parseInt(value, 10) | 0;
+  if(field === 'init') pstate[groupKey][idx].init = (value === 'off') ? 'off' : 'on';
+  markDirty();
+  renderLoopGroups();   // Refresh the Spill column in case loop changed
+}
+
+async function setSlotSpill(loopNum, value){
+  // Spill is a property of the Loop Definition (shared across all presets).
+  // Update the loop def and immediately transmit it so the device stays
+  // in sync — this is the same behaviour as editing Spill in the Loops panel.
+  if(!midiOK){
+    alert('Connect MIDI first — open Settings → Connect.');
+    renderLoopGroups();  // revert the UI change
+    return;
+  }
+  const idx = loopNum - 1;
+  const ld = loopdefs[idx];
+  if(!ld){ renderLoopGroups(); return; }
+  const spill = value === '1';
+  const body = {
+    idx: idx,
+    full_name: ld.full_name,
+    nick_name: ld.nick_name,
+    channel: ld.channel,
+    spill: spill
+  };
+  const r = await fetch('/api/write_loopdef', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)}).then(r=>r.json());
+  if(r.ok){
+    if(r.loopdef) loopdefs[idx] = r.loopdef;
+    showBanner(`✓ Loop #${loopNum.toString().padStart(2,'0')} spill → ${spill?'YES':'NO'}`,'#44cc44',2500);
+    renderLoopGroups();
+    renderLoopDefsPanel();
+  } else {
+    alert('Spill update failed: ' + (r.error||'unknown'));
+    renderLoopGroups();
+  }
+  refreshLog();
+}
+
+// ── Loop-definition panel ──────────────────────────────────────────────────────
+function renderLoopDefsPanel(){
+  const tb = document.getElementById('loopdefs-rows');
+  if(!tb) return;
+  tb.innerHTML = '';
+  if(!loopdefs.length){
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="6" style="text-align:center;color:#888;padding:20px">
+      No dump loaded. Load a .syx file to see loop definitions.</td>`;
+    tb.appendChild(tr);
+    return;
+  }
+  loopdefs.forEach((ld, idx)=>{
+    const num = (idx+1).toString().padStart(2,'0');
+    let chanOpts = '';
+    for(let c=1; c<=16; c++){
+      chanOpts += `<option value="${c}"${ld.channel===c?' selected':''}>${c.toString().padStart(2,'0')}</option>`;
+    }
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${num}</td>
+      <td><input type="text" id="ld-name-${idx}" value="${(ld.full_name||'').replace(/"/g,'&quot;')}" maxlength="14" style="width:100%"></td>
+      <td><input type="text" id="ld-nick-${idx}" value="${(ld.nick_name||'').replace(/"/g,'&quot;')}" maxlength="8" style="width:100%"></td>
+      <td><select id="ld-chan-${idx}">${chanOpts}</select></td>
+      <td><select id="ld-spill-${idx}">
+        <option value="0"${!ld.spill?' selected':''}>NO</option>
+        <option value="1"${ld.spill?' selected':''}>YES</option>
+      </select></td>
+      <td><button class="btn g" style="padding:2px 8px;font-size:9px" onclick="saveLoopDef(${idx})">SEND</button></td>`;
+    tb.appendChild(tr);
+  });
+}
+
+// ── Global ties ───────────────────────────────────────────────────────────────
+async function loadTies(){
+  try{
+    const r = await fetch('/api/global_ties').then(r=>r.json());
+    const st = document.getElementById('tie-status');
+    if(!r.loaded || !r.ties){
+      if(st) st.textContent = 'No dump loaded.';
+      return;
+    }
+    const t = r.ties;
+    document.getElementById('tie-front_rear').value = t.front_rear ? '1' : '0';
+    document.getElementById('tie-in1_in2').value   = t.in1_in2   ? '1' : '0';
+    document.getElementById('tie-in1_out2').value  = t.in1_out2  ? '1' : '0';
+    document.getElementById('tie-in2_out3').value  = t.in2_out3  ? '1' : '0';
+    if(st) st.textContent = '';
+  }catch(e){}
+}
+
+async function saveTies(){
+  if(!midiOK){ alert('Connect MIDI first.'); return; }
+  const body = {
+    ties: {
+      front_rear: document.getElementById('tie-front_rear').value === '1',
+      in1_in2:    document.getElementById('tie-in1_in2').value   === '1',
+      in1_out2:   document.getElementById('tie-in1_out2').value  === '1',
+      in2_out3:   document.getElementById('tie-in2_out3').value  === '1',
+    }
+  };
+  const r = await fetch('/api/global_ties',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)}).then(r=>r.json());
+  const st = document.getElementById('tie-status');
+  if(r.ok){
+    if(st){ st.textContent = `✓ Ties sent (${r.bytes} B)`; st.style.color='#44cc44'; }
+    showBanner(`✓ Global ties updated (${r.bytes} B)`, '#44cc44', 2500);
+  } else {
+    if(st){ st.textContent = `✗ ${r.error||'failed'}`; st.style.color='#cc4444'; }
+  }
+  refreshLog();
+}
+
+// ── Device front-panel render (live mirror of current preset state) ─────────
+function renderDevice(){
+  const host = document.getElementById('dev-buttons');
+  if(!host) return;
+
+  // Update LCD lines — second line varies with mode
+  const num = (preset+1).toString().padStart(3,'0');
+  const full = (pstate.name_full || names.preset[preset] || `Preset #${num}`).padEnd(14,' ').slice(0,14);
+  const nick = (pstate.name_nick || '').padEnd(8,' ').slice(0,8);
+  const l1 = document.getElementById('dev-lcd-l1');
+  const l2 = document.getElementById('dev-lcd-l2');
+  if(l1) l1.textContent = `${num} ${full}`.slice(0,16);
+  const modeLabel = {
+    loop:  nick.trim().length ? `[${nick}]` : 'Loop Switch',
+    route: 'Mix/Route',
+    fade:  'Fade Mute',
+    hard:  'Hard Mute'
+  };
+  if(l2) l2.textContent = modeLabel[pstate.mode] || '— Liquid Router —';
+
+  // Build/refresh the 16 buttons (only on first call)
+  if(host.children.length !== 16){
+    host.innerHTML = '';
+    for(let i=1; i<=16; i++){
+      const b = document.createElement('div');
+      b.className = 'dev-btn';
+      b.id = `devbtn-${i}`;
+      b.innerHTML = `<div class="num">${i}</div><span></span>`;
+      host.appendChild(b);
+    }
+  }
+
+  // Per-button colour rules:
+  //   loop  — Group 1 = green, Group 2 = red, both = yellow; bright/dim = init
+  //   route — green: ch is a destination send fed by some return
+  //          red:    ch's return feeds some send
+  //          orange: both
+  //   fade  — pulsing dim red on every channel (mute is in progress / stable)
+  //   hard  — solid dim red on every channel
+  const mode = pstate.mode;
+  const inG1 = new Map(), inG2 = new Map();
+  if(mode === 'loop'){
+    (pstate.loop_g1||[]).forEach((s, i)=>{ if(s.loop) inG1.set(i+1, s.init==='on' ? 'on':'off'); });
+    (pstate.loop_g2||[]).forEach((s, i)=>{ if(s.loop) inG2.set(i+1, s.init==='on' ? 'on':'off'); });
+  }
+
+  for(let ch=1; ch<=16; ch++){
+    const btn = document.getElementById(`devbtn-${ch}`);
+    if(!btn) continue;
+    btn.className = 'dev-btn';
+    if(mode === 'loop'){
+      const g1 = inG1.get(ch); const g2 = inG2.get(ch);
+      if(g1 && g2)       btn.classList.add('y-on');
+      else if(g1)        btn.classList.add(g1==='on' ? 'g-on':'g-off');
+      else if(g2)        btn.classList.add(g2==='on' ? 'r-on':'r-off');
+    } else if(mode === 'route'){
+      const hasIn  = conns.some(c => c.in_ch === ch);
+      const hasOut = conns.some(c => c.out_ch === ch);
+      if(hasIn && hasOut) btn.classList.add('o-on');
+      else if(hasOut)     btn.classList.add('g-on');
+      else if(hasIn)      btn.classList.add('r-on');
+    } else if(mode === 'fade'){
+      btn.classList.add('mute-fade');
+    } else if(mode === 'hard'){
+      btn.classList.add('mute-hard');
+    }
+  }
+}
+
+async function saveLoopDef(idx){
+  if(!midiOK){alert('Connect MIDI first — open Settings → Connect.');return;}
+  const body = {
+    idx: idx,
+    full_name: document.getElementById('ld-name-'+idx).value,
+    nick_name: document.getElementById('ld-nick-'+idx).value,
+    channel:   parseInt(document.getElementById('ld-chan-'+idx).value, 10),
+    spill:     document.getElementById('ld-spill-'+idx).value === '1'
+  };
+  const r = await fetch('/api/write_loopdef', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)}).then(r=>r.json());
+  if(r.ok){
+    if(r.loopdef) loopdefs[idx] = r.loopdef;
+    showBanner(`✓ Loop #${(idx+1).toString().padStart(2,'0')} sent (${r.bytes}B)`,'#44cc44',3000);
+    renderLoopDefsPanel();
+    // Also refresh Loop Group tables — loop names may have changed
+    renderLoopGroups();
+  } else {
+    alert('Failed: ' + (r.error||'unknown'));
+  }
+  refreshLog();
+}
+
+function renderMixer(kind){
+  const containerId = kind==='trim' ? 'trim-strips' : 'gain-strips';
+  const container = document.getElementById(containerId);
+  if(!container) return;
+  const chans = kind==='trim' ? TRIM_CHANS : GAIN_HW_CHANS;
+  const max = kind==='trim' ? 33 : 255;
+  const def = kind==='trim' ? 0 : 112;
+  const vals = kind==='trim' ? pstate.trim : pstate.gains;
+  container.innerHTML = '';
+  chans.forEach(ch => {
+    const i = ch - 1;
+    const cur = vals[i] ?? def;
+    const muted = kind==='trim' && cur===33;
+    const disabled = kind==='trim' && !TRIM_HW_CHANS.has(ch);
+    const strip = document.createElement('div');
+    strip.className = 'mx-strip' + (muted?' muted':'') + (disabled?' disabled':'');
+    strip.title = disabled ? 'Channel has no physical trim pot' : '';
+    const label = (kind==='trim' ? names.chan[i] : names.out[i]) || `Ch ${ch}`;
+    strip.innerHTML = `
+      <div class="mx-lbl">${label}</div>
+      <div class="mx-ch">${ch.toString().padStart(2,'0')}</div>
+      <div class="mx-rail">
+        <input type="range" class="mx-fader" min="0" max="${max}" value="${cur}"
+          ${disabled?'disabled':''}
+          oninput="onFader('${kind}', ${i}, this.value)">
+      </div>
+      <div class="mx-val" id="${kind}-v${i}">${muted?'MUTE':cur}</div>`;
+    container.appendChild(strip);
+  });
+}
+
+function onFader(kind, i, val){
+  val = parseInt(val, 10);
+  const arr = kind==='trim' ? pstate.trim : pstate.gains;
+  arr[i] = val;
+  const disp = document.getElementById(`${kind}-v${i}`);
+  if(disp) disp.textContent = (kind==='trim' && val===33) ? 'MUTE' : val;
+  // Also toggle muted class on the containing strip
+  const strip = disp && disp.closest('.mx-strip');
+  if(strip){
+    strip.classList.toggle('muted', kind==='trim' && val===33);
+  }
+  markDirty();
+}
+
+function markDirty(){
+  // Capture any text input changes back into pstate
+  pstate.name_full = document.getElementById('pp-name').value;
+  pstate.name_nick = document.getElementById('pp-nick').value;
+  pstate.mode      = document.getElementById('pp-mode').value;
+  // Update the tabs if name changed
+  names.preset[preset] = pstate.name_full || ('Preset '+(preset+1));
+  // Stash a snapshot into the dirty cache so it survives preset switching
+  dirtyCache[preset] = snapshotCurrent();
+  msg('⚠ Unsaved','#ffcc00');
+  const activeTab = document.querySelector('.ptab.act');
+  if(activeTab){
+    activeTab.classList.add('dirty');
+    activeTab.textContent = '● ' +
+      (preset+1).toString().padStart(3,'0') + ' ' + names.preset[preset];
+  }
+  updateDisp();
+  renderDevice();
+}
+
+// ── Jack columns ──────────────────────────────────────────────────────────────
+function buildJacks(){
+  const jl=document.getElementById('jleft'), jr=document.getElementById('jright');
+  const lh=jl.firstElementChild, rh=jr.firstElementChild;
+  jl.innerHTML=''; jl.appendChild(lh);
+  jr.innerHTML=''; jr.appendChild(rh);
+
+  for(let ch=1;ch<=16;ch++){
+    const ic=conns.filter(c=>c.in_ch===ch).length;
+    const oc=conns.filter(c=>c.out_ch===ch).length;
+    const inn=names.chan[ch-1]||'Return '+ch;
+    const outn=names.out[ch-1]||'Send '+ch;
+
+    const lr=document.createElement('div');
+    lr.className='jr'+(ic?' conn':'');
+    lr.innerHTML=`<div class="jsk${ic?' lit':''}" id="lsk${ch}"></div>
+      <div class="jinfo"><div class="jn">${inn}</div>
+      <div class="jid${ic?' lit':''}">IN ${String(ch).padStart(2,'0')}${ic?' ×'+ic:''}</div></div>`;
+    lr.querySelector('.jsk').addEventListener('mousedown',e=>startDrag(e,'in',ch));
+    jl.appendChild(lr);
+
+    const rr=document.createElement('div');
+    rr.className='jr'+(oc?' conn':'');
+    rr.innerHTML=`<div class="jinfo" style="text-align:right">
+      <div class="jn">${outn}</div>
+      <div class="jid${oc?' lit':''}" style="text-align:right">${oc?'×'+oc+' ':''}OUT ${String(ch).padStart(2,'0')}</div></div>
+      <div class="jsk${oc?' lit':''}" id="rsk${ch}"></div>`;
+    rr.querySelector('.jsk').addEventListener('mousedown',e=>startDrag(e,'out',ch));
+    jr.appendChild(rr);
+  }
+  setTimeout(drawCables,25);
+}
+
+// ── Cables ────────────────────────────────────────────────────────────────────
+function jackXY(side,ch){
+  const area=document.getElementById('rarea');
+  const el=document.getElementById((side==='in'?'lsk':'rsk')+ch);
+  if(!el||!area) return {x:0,y:0};
+  const er=el.getBoundingClientRect(), ar=area.getBoundingClientRect();
+  return {x:side==='in'?145:area.clientWidth-145, y:er.top-ar.top+er.height/2};
+}
+
+function drawCables(mx,my){
+  const svg=document.getElementById('rsvg');
+  const area=document.getElementById('rarea');
+  if(!svg||!area) return;
+  const w=area.clientWidth-290, h=area.clientHeight;
+  svg.style.left='145px'; svg.style.width=w+'px'; svg.style.height=h+'px';
+  svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
+  svg.innerHTML='';
+
+  conns.forEach((c,i)=>{
+    const p1=jackXY('in',c.in_ch), p2=jackXY('out',c.out_ch);
+    cable(svg,0,p1.y,w,p2.y,c.color,2.5,false,i);
+  });
+  if(drag&&mx!==undefined){
+    const a=jackXY(drag.side,drag.ch);
+    cable(svg,drag.side==='in'?0:w,a.y,mx-145,my,COLORS[(drag.ch-1)%COLORS.length],2,true);
+  }
+}
+
+function cable(svg,x1,y1,x2,y2,col,w,dash,idx){
+  const dx=Math.abs(x2-x1)*0.45+25;
+  const d=`M${x1},${y1} C${x1+dx},${y1} ${x2-dx},${y2} ${x2},${y2}`;
+  const p=document.createElementNS('http://www.w3.org/2000/svg','path');
+  p.setAttribute('d',d); p.setAttribute('stroke',col); p.setAttribute('stroke-width',w);
+  p.setAttribute('fill','none'); p.setAttribute('stroke-linecap','round');
+  p.setAttribute('opacity',dash?'0.4':'0.85');
+  if(dash) p.setAttribute('stroke-dasharray','7,4');
+  svg.appendChild(p);
+  if(idx!==undefined){
+    const hit=p.cloneNode();
+    hit.setAttribute('stroke','transparent'); hit.setAttribute('stroke-width','12');
+    hit.style.cursor='pointer'; hit.style.pointerEvents='stroke';
+    hit.addEventListener('click',()=>removeConn(idx));
+    svg.appendChild(hit);
+    [[x1,y1],[x2,y2]].forEach(([cx,cy])=>{
+      const c2=document.createElementNS('http://www.w3.org/2000/svg','circle');
+      c2.setAttribute('cx',cx);c2.setAttribute('cy',cy);
+      c2.setAttribute('r',4);c2.setAttribute('fill',col);
+      svg.appendChild(c2);
+    });
+  }
+}
+
+// ── Drag ──────────────────────────────────────────────────────────────────────
+function startDrag(e,side,ch){
+  e.preventDefault();
+  drag={side,ch};
+  document.getElementById((side==='in'?'lsk':'rsk')+ch)?.classList.add('drag');
+  const ar=document.getElementById('rarea').getBoundingClientRect();
+  const mv=ev=>drawCables(ev.clientX-ar.left+145,ev.clientY-ar.top);
+  const up=ev=>{
+    document.getElementById((side==='in'?'lsk':'rsk')+ch)?.classList.remove('drag');
+    const el=document.elementFromPoint(ev.clientX,ev.clientY);
+    const id=el?.id||el?.closest?.('[id]')?.id||'';
+    const m=id.match(/^(l|r)sk(\d+)$/);
+    if(m){
+      const tside=m[1]==='l'?'in':'out', tch=parseInt(m[2]);
+      if(drag.side==='in'&&tside==='out') addConn(drag.ch,tch);
+      else if(drag.side==='out'&&tside==='in') addConn(tch,drag.ch);
+    }
+    drag=null; document.removeEventListener('mousemove',mv); document.removeEventListener('mouseup',up);
+    drawCables();
+  };
+  document.addEventListener('mousemove',mv); document.addEventListener('mouseup',up);
+}
+
+function addConn(in_ch,out_ch){
+  if(conns.some(c=>c.in_ch===in_ch&&c.out_ch===out_ch)) return;
+  conns.push({in_ch,out_ch,color:COLORS[(in_ch-1)%COLORS.length]});
+  buildJacks(); statsUpdate(); markDirty();
+}
+function removeConn(i){
+  conns.splice(i,1); buildJacks(); statsUpdate(); markDirty();
+}
+function statsUpdate(){
+  document.getElementById('sb-c').textContent=conns.length;
+  document.getElementById('sb-a').textContent=new Set(conns.map(c=>c.out_ch)).size;
+}
+
+// ── Toolbar actions ───────────────────────────────────────────────────────────
+function clearAll(){if(!confirm('Clear all connections for this preset?'))return;conns=[];buildJacks();drawCables();msg('Cleared','#ffcc00');}
+function make1to1(){conns=Array.from({length:16},(_,i)=>({in_ch:i+1,out_ch:i+1,color:COLORS[i%16]}));buildJacks();msg('⚠ 1:1 set','#ffcc00');}
+function clearPreset(){clearAll();}
+function copyConns(){copied=JSON.parse(JSON.stringify(conns));msg('Copied','#44cc44',2000);}
+function pasteConns(){if(!copied){alert('Nothing copied');return;}conns=JSON.parse(JSON.stringify(copied));buildJacks();markDirty();msg('⚠ Pasted','#ffcc00');}
+
+function discardEdits(){
+  if(!dirtyCache[preset]){msg('Nothing to revert','#888',2000);return;}
+  if(!confirm(`Discard unsaved edits to preset ${preset+1}?`)) return;
+  delete dirtyCache[preset];
+  loadPreset();
+  buildTabs();
+}
+
+// Warn on close if there are unsaved edits
+window.addEventListener('beforeunload', (e)=>{
+  if(Object.keys(dirtyCache).length > 0){
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function sendPreset(){
+  if(!midiOK){alert('Connect MIDI first — click Settings tab');return;}
+  // Capture latest inputs
+  pstate.name_full = document.getElementById('pp-name').value;
+  pstate.name_nick = document.getElementById('pp-nick').value;
+  pstate.mode      = document.getElementById('pp-mode').value;
+  const body = {
+    preset_idx: preset,
+    connections: conns.map(c=>[c.in_ch,c.out_ch]),
+    name_full:  pstate.name_full,
+    name_nick:  pstate.name_nick,
+    mode:       pstate.mode,
+    trim:       pstate.trim,
+    gains:      pstate.gains,
+    amps:       pstate.amps,
+    loop_g1:    pstate.loop_g1,
+    loop_g2:    pstate.loop_g2
+  };
+  const r=await fetch('/api/write_preset',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  }).then(r=>r.json());
+  if(r.ok){
+    msg(`✓ Written (${r.bytes}B)`,'#44cc44',3000);
+    showBanner(`✓ Preset ${preset+1} sent (${r.bytes} bytes)`, '#44cc44', 3000);
+    // Clear dirty state for this preset — it's now in sync with the device
+    delete dirtyCache[preset];
+    buildTabs();
+  } else {
+    const err = r.error || 'unknown error — check the Log tab';
+    alert('Send failed: '+err);
+    showBanner('✗ Send failed: '+err, '#cc4444', 6000);
+  }
+  refreshLog();
+}
+async function getFromDevice(){
+  alert('Trigger from LR front panel:\nMenu → Utility → Full MIDI Dump\n\nData arrives automatically via MIDI IN.');
+}
+
+// ── JSON save/load ────────────────────────────────────────────────────────────
+function openJSON(){document.getElementById('fi-json').click();}
+
+async function onJSONFile(input){
+  const file=input.files[0]; if(!file) return;
+  try{
+    const text=await file.text();
+    const snap=JSON.parse(text);
+    if(!snap.presets){alert('Invalid config file');return;}
+    if(snap.names){
+      names=snap.names;
+      await fetch('/api/names',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(names)});
+    }
+    jsonCache=snap.presets;
+    buildTabs(); buildNameInputs();
+    await loadPreset();
+    showPanel('routes');
+    msg('✓ Loaded '+file.name,'#44cc44',3000);
+  }catch(e){alert('Failed: '+e.message);}
+  input.value='';
+}
+
+async function saveJSON(){
+  const snap={version:'v10',saved:new Date().toISOString(),names,presets:[]};
+  for(let i=0;i<256;i++){
+    const d=await fetch('/api/preset/'+i).then(r=>r.json());
+    snap.presets.push({index:i,name:names.preset[i]||'P'+(i+1),
+      connections:d.connections||[],gains:d.gains||Array(16).fill(112)});
+  }
+  const blob=new Blob([JSON.stringify(snap,null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download='lr_a16_config.json';a.click();
+  URL.revokeObjectURL(url);
+  msg('✓ Saved lr_a16_config.json','#44cc44',3000);
+}
+
+// ── SysEx file ────────────────────────────────────────────────────────────────
+function showBanner(text, color='#ffcc00', autoHideMs=0){
+  const b=document.getElementById('banner');
+  b.textContent=text; b.style.color=color; b.style.display='block';
+  if(autoHideMs) setTimeout(()=>{if(b.textContent===text) b.style.display='none';}, autoHideMs);
+}
+
+async function onSYXFile(input){
+  const file=input.files[0]; if(!file) return;
+  const st=document.getElementById('syx-status');
+  const kb = Math.round(file.size/1024);
+  st.textContent=`Reading ${file.name} (${kb} KB)…`; st.style.color='#ffcc00';
+  showBanner(`⏳ Loading ${file.name} (${kb} KB)…`, '#ffcc00');
+  const ab=await file.arrayBuffer();
+  st.textContent=`Uploading ${kb} KB to parser…`; st.style.color='#ffcc00';
+  const r=await fetch('/api/load_bytes',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({bytes:Array.from(new Uint8Array(ab)),filename:file.name})
+  }).then(r=>r.json());
+  if(r.ok){
+    const summary=`✓ ${file.name} — ${r.count} messages, ${r.presets} presets loaded`;
+    st.textContent=summary; st.style.color='#44cc44';
+    showBanner(summary, '#44cc44', 4000);
+    // Refresh preset-name cache + loop defs from server
+    try{
+      const n=await fetch('/api/names').then(r=>r.json());
+      if(n.preset && n.preset.length) names.preset=n.preset;
+      if(n.chan   && n.chan.length)   names.chan  =n.chan;
+      if(n.out    && n.out.length)    names.out   =n.out;
+      buildTabs(); buildNameInputs();
+    }catch(e){}
+    try{
+      const l=await fetch('/api/loopdefs').then(r=>r.json());
+      if(l.loopdefs && l.loopdefs.length) loopdefs = l.loopdefs;
+      renderLoopDefsPanel();
+    }catch(e){}
+    await loadTies();
+    await loadPreset();
+  }else{
+    const err='✗ Failed: '+(r.error||'unknown');
+    st.textContent=err; st.style.color='#cc4444';
+    showBanner(err, '#cc4444', 6000);
+  }
+  input.value=''; refreshLog();
+}
+
+async function restoreAll(){
+  const s=await fetch('/api/summary').then(r=>r.json());
+  if(!s.total){alert('Load a .syx file first');return;}
+  if(!midiOK){alert('Connect MIDI first — click the Settings tab.');return;}
+  // ~150ms/message × 440 messages ≈ 66 seconds. Warn the user.
+  const seconds = Math.ceil(s.total * 0.15);
+  if(!confirm(`Send all ${s.total} messages to device?\n`
+    +`This overwrites all presets and takes ~${seconds} seconds.\n`
+    +`Progress will display in the header banner.`)) return;
+  const r=await fetch('/api/restore_all',{method:'POST'}).then(r=>r.json());
+  // The banner is updated via socketio events, but also show a summary alert.
+  if(!r.ok) alert('Restore failed: '+(r.error||'unknown'));
+  refreshLog();
+}
+
+async function clearDump(){
+  if(!confirm('Clear loaded SysEx data?'))return;
+  await fetch('/api/clear',{method:'POST'});
+  document.getElementById('syx-status').textContent='';
+  conns=[]; buildJacks(); drawCables();
+}
+
+// ── Names ─────────────────────────────────────────────────────────────────────
+function buildNameInputs(){
+  // Preset names — 256
+  const pg=document.getElementById('ng-preset'); pg.innerHTML='';
+  for(let i=0;i<256;i++){
+    const inp=document.createElement('input'); inp.type='text'; inp.id='pn'+i;
+    inp.value=names.preset[i]||''; inp.placeholder='P'+(i+1); inp.style.fontSize='10px';
+    pg.appendChild(inp);
+  }
+  // Channel names — 16 each
+  ['ng-chan','ng-out'].forEach((gid,side)=>{
+    const g=document.getElementById(gid); g.innerHTML='';
+    for(let i=0;i<16;i++){
+      const inp=document.createElement('input'); inp.type='text';
+      inp.id=(side?'on':'cn')+i;
+      inp.value=(side?names.out:names.chan)[i]||''; inp.placeholder=(side?'Out':'In')+(i+1);
+      inp.style.fontSize='10px'; g.appendChild(inp);
+    }
+  });
+}
+
+async function saveNames(){
+  names.preset=Array.from({length:256},(_,i)=>document.getElementById('pn'+i)?.value||(names.preset[i]||'P'+(i+1)));
+  names.chan=Array.from({length:16},(_,i)=>document.getElementById('cn'+i)?.value||(names.chan[i]||'In'+(i+1)));
+  names.out=Array.from({length:16},(_,i)=>document.getElementById('on'+i)?.value||(names.out[i]||'Out'+(i+1)));
+  await fetch('/api/names',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(names)});
+  buildTabs(); buildJacks();
+  alert('Names saved');
+}
+
+// ── Misc ──────────────────────────────────────────────────────────────────────
+async function sendRaw(){
+  const h=document.getElementById('raw-hex').value;
+  await fetch('/api/send_raw',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({hex:h})});
+  refreshLog();
+}
+
+let _msgTimer;
+function msg(text,color='#666',timeout=0){
+  const e=document.getElementById('unsaved');
+  e.textContent=text; e.style.color=color;
+  if(timeout){clearTimeout(_msgTimer);_msgTimer=setTimeout(()=>{if(e.textContent===text)e.textContent='';},timeout);}
+}
+
+function clearLog(){document.getElementById('logw').innerHTML='';}
+
+async function refreshLog(){
+  const d=await fetch('/api/log?since=0').then(r=>r.json());
+  const el=document.getElementById('logw');
+  el.innerHTML=d.entries.slice(-100).map(e=>
+    `<div class="le ${e.level}"><span class="ts">[${e.ts}]</span><span class="m"> ${e.msg}</span></div>`
+  ).join('')||'<div style="color:#444">No activity yet.</div>';
+  el.scrollTop=el.scrollHeight;
+}
+
+window.addEventListener('resize',()=>drawCables());
+init();
+</script>
+</body>
+</html>'''
+
+if __name__=='__main__':
+    log('info',f"FAMC Liquid Router A-16 — USB Direct Editor (read-only) — {platform.system()}")
+    log('info','Open http://localhost:5005')
+    socketio.run(app,host='0.0.0.0',port=5005,debug=False,allow_unsafe_werkzeug=True)

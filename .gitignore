@@ -1,0 +1,19 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Build artifacts (the .c sources are tracked; built binaries are not)
+*.dylib
+*.o
+
+# NOTE: scripts/ARTIFACTS/ is intentionally tracked here — it holds reference
+# data (EEPROM backups, matched v6/DIN dump pairs, the protocol capture).
