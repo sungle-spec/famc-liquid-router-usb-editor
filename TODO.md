@@ -50,8 +50,10 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
 - [ ] **Untested-over-USB write types**: global ties (cmd-0E) and loop-def writes aren't
       v6-readable, so verify by ACK + on-device check only. Restore-All streams all originals
       on one handshake (best-effort ACK) — destructive.
-- [ ] Minor: gain **ch1** boundary glitch (unused on the A-16 — gains apply ch7–14); name
-      input can desync after a reconnect (unintended name write) — small frontend fix.
+- [x] Gain encoding fixed (2026-06-10): gains are **(hi,lo) pairs at `0xB9`** (was `0xB8`
+      + lo-hi — both wrong, caused channel shift/corruption). All 16 channels write exact,
+      verified alongside loops. Name-input post-reconnect desync: added a guard in
+      `loadPreset` (drop stale dirty snapshot); couldn't reproduce the original heisenbug.
 - [ ] Scratch presets to tidy later: #256 (trim/gain), #255 (Loop #005). #250 restored clean.
 
 ## 4. USB editor UI polish — DONE (2026-06-10)

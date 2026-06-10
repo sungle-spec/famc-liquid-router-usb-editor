@@ -19,9 +19,8 @@ CONFIRMED PROTOCOL (the 512-byte write packet):
     +0x27..+0x36   Nick name (8 chars, nibble (hi,lo) ASCII)
     +0x38..+0x7B   Routing matrix (decoded bytes 22-55, (lo,hi) nibble order)
     +0x7A          Loop Group 1 slot 1 (loop ref) -- experimental
-    +0xB8..+0xD7   Gains ch1..ch16 (decoded bytes 86-101, (lo,hi) order)
-    +0xC5          Mode flag (0x0F = Loop Switch, 0x07 = Mix/Route) -- shares
-                    byte with gain ch7 high nibble; treat carefully.
+    +0xB9..+0xD8   Gains ch1..ch16 ((hi,lo) nibble pairs, 0..127). ch1 hi byte
+                    (0xB9) doubles as loop-group-2 slot-16's ignored odd byte.
     +0xFD..+0x11C  Trim ch1..ch16 (32 bytes, (hi,lo) order, values 0..33)
     +0x141 / +0x142  Amp switches: on-bitmap / off-bitmap, bit (amp-1).
                     Both clear = Do Nothing. (NOT per-amp value bytes.)
@@ -102,10 +101,12 @@ AMP_N = 4                                # 4 amp/control switches
 AMP_ON_OFF  = 0x141
 AMP_OFF_OFF = 0x142
 MODE_OFF = 0xC5                           # single byte (hi nibble); shares with gain ch7
-GAIN_FILE_OFF = 0xBA                      # 16 channels × 2 bytes each, (lo,hi).
-                                         # WAS 0xB8 (off by 2) — that overlapped
-                                         # loop-group-2 slot 16 and misdecoded ch1.
-                                         # Verified vs v6 over USB 2026-06-10.
+GAIN_FILE_OFF = 0xB9                      # 16 channels × 2 bytes each, (HI,LO) order.
+                                         # ch_i = (raw[0xB9+i*2]<<4)|raw[0xBA+i*2].
+                                         # Probe-confirmed 2026-06-10 (clearing 0xB9
+                                         # drops ch1 hi nibble, 0xBA drops ch1 lo). ch1's
+                                         # hi byte (0xB9) is loop-g2 slot-16's ignored odd
+                                         # byte, so no real overlap. (Was wrongly 0xB8/lo-hi.)
 
 # Per-preset loop groups (raw, not nibble-encoded). Each group: 16 slots × 2 bytes.
 #   byte[i*2]   = (init << 7) | loop_ref   (loop_ref 0=empty, 1..30 = Loop #NNN)
@@ -209,7 +210,7 @@ def decode_amps(raw):
             for i in range(AMP_N)]   # 0=Do Nothing, 1=Force ON, 2=Force OFF
 
 def decode_gains(raw):
-    return [decode_lohi_byte(raw, GAIN_FILE_OFF + i*2) for i in range(16)]
+    return [decode_hilo_byte(raw, GAIN_FILE_OFF + i*2) for i in range(16)]
 
 def decode_mode(raw):
     """Mode byte at preset-slot +0x38.
@@ -352,12 +353,11 @@ def splice_preset(raw, updates):
         out[AMP_OFF_OFF] = off_map
 
     if updates.get('gains'):
-        # Gains use (lo, hi) ordering at +0xB8
+        # Gains are (hi, lo) nibble pairs at +0xB9 (probe-confirmed).
         for i, v in enumerate(updates['gains'][:16]):
             if v is None: continue
-            v = max(0, min(255, int(v)))
-            out[GAIN_FILE_OFF + i*2]     = v & 0xF
-            out[GAIN_FILE_OFF + i*2 + 1] = (v >> 4) & 0xF
+            v = max(0, min(127, int(v)))
+            out[GAIN_FILE_OFF + i*2:GAIN_FILE_OFF + i*2 + 2] = encode_hilo_byte(v)
 
     # Routing — the existing decoded-payload encoder still works, we just
     # splice its result into the slice between file +0x38 and +0x7C.
@@ -1957,6 +1957,9 @@ async function loadPreset(){
   };
   // Sync cached editor name from decoded sysex name if available
   if(pstate.loaded && pstate.name_full){ names.preset[preset] = pstate.name_full; }
+  // Fresh server data is now authoritative for this preset — drop any stale
+  // dirty snapshot so a later Send can't push a desynced (e.g. post-reconnect) value.
+  delete dirtyCache[preset];
   renderProps();
 
   buildJacks();

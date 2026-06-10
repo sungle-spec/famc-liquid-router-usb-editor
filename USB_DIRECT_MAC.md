@@ -150,9 +150,12 @@ inherited from the cloned MIDI editor; both fixed and hardware-verified:
 
 | Field | DIN write location | Encoding |
 |---|---|---|
-| gains | `0xBA`+i*2 (was `0xB8`, off by 2 — overlapped loop-g2) | (lo,hi) nibble pair |
+| gains | `0xB9`+i*2 (was `0xB8` + lo-hi order — both wrong) | **(hi,lo)** nibble pair, 0–127; ch1 hi byte = loop-g2 slot-16's ignored odd byte |
 | loop g1 / g2 | `0x7A` / `0x9A`, 2 bytes/slot | **even byte = the v6 loop byte** `(init<<7)\|loop_ref`; odd byte ignored by the device |
 | amps | on-map `0x141`, off-map `0x142` (was per-amp `encode_hilo` at `0x140`) | bit (amp-1); v6 byte155 = `(0x141&0xF)<<4 \| (0x142&0xF)` |
+
+All three RE'd by single-byte DIN probes (`set DIN[X]=0x0F` or `0x00`) over USB, reading
+the v6 dump back and watching which v6 byte/nibble moved.
 
 The v6 format is *cleaner* than DIN (plain bytes, no nibble packing) — notably its
 gains are **more reliable** than DIN's (the editor's DIN gain decoder has a
