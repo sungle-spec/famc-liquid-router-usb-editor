@@ -1192,9 +1192,13 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
   overflow-x:hidden;box-shadow:inset -1px 0 0 #2a2a2a}
 .ptabs::-webkit-scrollbar{width:7px}
 .ptabs::-webkit-scrollbar-thumb{background:#333;border-radius:3px}
-.ptabs-hd{position:sticky;top:0;z-index:1;padding:7px 11px;font-size:9px;
+.ptabs-hd{position:sticky;top:0;z-index:1;padding:7px 11px 8px;font-size:9px;
   font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:#888;
   background:linear-gradient(180deg,#1e1e1e,#141414);border-bottom:1px solid #000}
+.preset-search{display:block;width:100%;margin-top:6px;padding:5px 8px;
+  background:#0f0f0f;border:1px solid #3a3a3a;border-radius:4px;color:#ddd;
+  font-size:11px;font-family:inherit;text-transform:none;letter-spacing:normal;font-weight:normal}
+.preset-search:focus{outline:none;border-color:#2c6e2c;box-shadow:0 0 5px rgba(0,200,80,0.3)}
 .ptab{padding:13px 12px;color:#b4b4b4;font-size:12px;line-height:1.6;cursor:pointer;
   min-height:20px;box-sizing:content-box;
   border-bottom:1px solid #1c1c1c;border-left:3px solid transparent;
@@ -1363,7 +1367,13 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 .mixer{flex:1;background:linear-gradient(180deg,#181818,#0a0a0a);
   padding:20px 18px;overflow-y:auto;display:flex;flex-direction:column}
 .mixer .mx-title{font-size:12px;color:var(--acc);text-transform:uppercase;
-  letter-spacing:2px;font-weight:bold;margin-bottom:14px;text-align:center}
+  letter-spacing:2px;font-weight:bold;margin-bottom:6px;text-align:center}
+.mixer .mx-legend{font-size:10px;color:#888;text-align:center;margin-bottom:14px;
+  line-height:1.4;max-width:560px;margin-left:auto;margin-right:auto}
+.mixer .mx-legend b{color:#bbb}
+.live-pill{display:inline-block;font-size:10px;font-weight:700;letter-spacing:.04em;
+  padding:1px 6px;border-radius:999px;background:#7c2d12;color:#fed7aa;
+  border:1px solid #9a3412;vertical-align:middle;margin-left:6px}
 .mixer .mx-strips{display:flex;gap:10px;justify-content:center;
   flex-wrap:nowrap;flex:1;align-items:stretch;min-height:0}
 .mx-strip{width:58px;background:linear-gradient(180deg,#2a2a2a,#181818);
@@ -1563,14 +1573,14 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   <div class="tsep"></div>
   <div class="tbt red" onclick="clearPreset()"><div class="ic">✕</div>Clear Settings</div>
   <div class="tbt red" onclick="resetPresetDefaults()" title="Reset this preset's every field to factory defaults (staged — review then Send)"><div class="ic">⟲</div>Reset Preset</div>
-  <div class="tbt red" onclick="showPanel('settings');scrollToCard('card-identity')"><div class="ic">▣</div>Presets</div>
-  <div class="tbt red" onclick="showPanel('loopdefs')"><div class="ic">⟲</div>Define Loops</div>
-  <div class="tbt red" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
+  <div class="tbt" onclick="showPanel('settings');scrollToCard('card-identity')"><div class="ic">▣</div>Presets</div>
+  <div class="tbt" onclick="showPanel('loopdefs')"><div class="ic">⟲</div>Define Loops</div>
+  <div class="tbt" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
   <div class="tsep"></div>
-  <div class="tbt" onclick="sendPreset()"><div class="ic">⬆</div>Send to LR</div>
+  <div class="tbt grn" onclick="sendPreset()" title="Write the current preset to the device"><div class="ic">⬆</div>Send to LR</div>
   <div class="tsep"></div>
-  <div class="tbt" onclick="restoreAll()" title="Rewrite every preset from the device reference"><div class="ic">🔄</div>Sync All</div>
-  <div class="tbt red" onclick="connectUSB()"><div class="ic">🔌</div>Connect</div>
+  <div class="tbt red" onclick="restoreAll()" title="DESTRUCTIVE: rewrite every preset on the device from the reference"><div class="ic">🔄</div>Sync All</div>
+  <div class="tbt grn" onclick="connectUSB()" title="Read the device over USB"><div class="ic">🔌</div>Connect</div>
   <!-- Hidden file inputs -->
   <input type="file" id="fi-json" accept=".json" style="display:none" onchange="onJSONFile(this)">
   <input type="file" id="fi-syx"  accept=".syx"  style="display:none" onchange="onSYXFile(this)">
@@ -1625,7 +1635,14 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 </div>
 
 <!-- Preset selector rail (vertical, shared across all panels) -->
-<div class="ptabs" id="ptabs"></div>
+<div class="ptabs" id="ptabs">
+  <div class="ptabs-hd">PRESETS (256)
+    <input class="preset-search" id="preset-search" type="search" autocomplete="off"
+           placeholder="Filter # / name / nick…" aria-label="Filter presets"
+           oninput="applyPresetFilter()" onkeydown="presetSearchKey(event)">
+  </div>
+  <div id="ptab-rows"></div>
+</div>
 
 <div class="main">
 
@@ -1740,10 +1757,11 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 
     <!-- Global Unbuffered Wiring Ties — editable + transmits on change -->
     <div class="card">
-      <div class="ct">Unbuffered Wiring Ties (Global)</div>
-      <p style="color:#666;font-size:10px;margin-bottom:8px">
-        Hardware-wide unbuffered jumpers. Changes transmit immediately to the
-        device (single cmd=0x0E global record, ~512 bytes).
+      <div class="ct">Unbuffered Wiring Ties (Global) <span class="live-pill">⚡ LIVE</span></div>
+      <p style="color:#888;font-size:10px;margin-bottom:8px">
+        Hardware-wide unbuffered jumpers. <b style="color:#fed7aa">These write to the
+        device the moment you change a dropdown</b> — there is no Send step (single
+        cmd=0x0E global record, ~512 bytes).
       </p>
       <div class="wire-row"><div class="wire-lbl">Front 1 &lt;&gt; Rear 1</div>
         <select id="tie-front_rear" onchange="saveTies()">
@@ -1836,6 +1854,8 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 <div id="pnl-trim" class="pv">
   <div class="mixer">
     <div class="mx-title">RETURN (input) TRIM  ·  Channels 3–16</div>
+    <div class="mx-legend">Channels 1–2 have no trim hardware (their faders are disabled).
+      Scale: <b>top = 0 (unity, no change)</b>, <b>bottom = 33 (mute)</b> — higher = more attenuation.</div>
     <div class="mx-strips" id="trim-strips"></div>
     <div class="fg" style="justify-content:center;margin-top:16px;gap:12px">
       <button class="btn"   onclick="discardEdits()">↺ Revert</button>
@@ -1851,6 +1871,8 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
 <div id="pnl-gain" class="pv">
   <div class="mixer">
     <div class="mx-title">SEND (output) GAIN  ·  Channels 7–14</div>
+    <div class="mx-legend">Only Sends 7–14 have gain stages — other channels have no gain hardware.
+      Stored range 0–127 (default 127).</div>
     <div class="mx-strips" id="gain-strips"></div>
     <div class="fg" style="justify-content:center;margin-top:16px;gap:12px">
       <button class="btn"   onclick="discardEdits()">↺ Revert</button>
@@ -2115,6 +2137,7 @@ async function init() {
   await usbStatus();
   await refreshConnState();     // badge reflects real server state on load (T03)
   await loadPreset();
+  installShortcuts();
   setInterval(refreshLog, 6000);
   setInterval(refreshConnState, 5000);   // keep badge honest (e.g. cable pulled)
 }
@@ -2158,24 +2181,73 @@ function scrollToCard(id){
 
 // ── Preset tabs ───────────────────────────────────────────────────────────────
 function buildTabs() {
-  const c = document.getElementById('ptabs');
+  // Rows live in their own container so the sticky header + search box persist
+  // across rebuilds (and keep focus/filter while you edit).
+  const c = document.getElementById('ptab-rows');
+  if(!c) return;
   c.innerHTML = '';
-  const hd = document.createElement('div');
-  hd.className = 'ptabs-hd'; hd.textContent = 'Presets (256)';
-  c.appendChild(hd);
   let active = null;
   for(let i=0;i<256;i++){
     const b = document.createElement('div');
     const dirty = !!dirtyCache[i];
+    const name = names.preset[i] || ('P'+(i+1));
     b.className = 'ptab' + (i===preset?' act':'') + (dirty?' dirty':'');
+    b.dataset.idx = i+1;                     // 1..256, for the filter
+    b.dataset.name = name;
+    b.dataset.nick = (pstate && i===preset ? (pstate.name_nick||'') : '');
     b.textContent = (dirty?'● ':'')
-      + (i+1).toString().padStart(3,'0') + ' ' + (names.preset[i]||'P'+(i+1));
+      + (i+1).toString().padStart(3,'0') + ' ' + name;
     b.onclick = (()=>{const idx=i; return ()=>switchPreset(idx);})();
     c.appendChild(b);
     if(i===preset) active = b;
   }
+  applyPresetFilter();                       // re-apply any active filter
   if(active) active.scrollIntoView({block:'nearest'});
   updateDisp();
+}
+
+// Type-to-filter the 256-row rail by number / full name / nick.
+function applyPresetFilter(){
+  const box = document.getElementById('preset-search');
+  const needle = (box ? box.value : '').trim().toLowerCase();
+  document.querySelectorAll('#ptab-rows .ptab').forEach(r=>{
+    const hay = [r.dataset.idx, ('00'+r.dataset.idx).slice(-3),
+                 (r.dataset.name||'').toLowerCase(), (r.dataset.nick||'').toLowerCase()].join(' ');
+    r.style.display = (!needle || hay.includes(needle)) ? '' : 'none';
+  });
+}
+function presetSearchKey(e){
+  if(e.key==='Escape'){ e.target.value=''; applyPresetFilter(); e.target.blur(); }
+  if(e.key==='Enter'){
+    const n = parseInt(e.target.value, 10);
+    if(!isNaN(n) && n>=1 && n<=256){ switchPreset(n-1); }
+    else { const first=document.querySelector('#ptab-rows .ptab:not([style*="display: none"])');
+           if(first) first.click(); }
+  }
+}
+function focusPresetSearch(){ const b=document.getElementById('preset-search'); if(b){ b.focus(); b.select(); } }
+
+// ── Keyboard shortcuts (ignored while typing in a field) ───────────────────────
+function installShortcuts(){
+  function typingInField(e){
+    const t=e.target, tag=(t&&t.tagName||'').toLowerCase();
+    return tag==='input'||tag==='textarea'||tag==='select'||(t&&t.isContentEditable);
+  }
+  document.addEventListener('keydown', async (e)=>{
+    const mod = e.metaKey || e.ctrlKey;
+    if(mod && (e.key==='s'||e.key==='S')){ e.preventDefault(); saveJSON(); return; }
+    if(mod && e.key==='Enter'){
+      e.preventDefault();
+      if(await uiConfirm('Send the current preset to the device?',{okText:'Send'})) sendPreset();
+      return;
+    }
+    if(typingInField(e)) return;
+    switch(e.key){
+      case 'ArrowUp': case '[':   e.preventDefault(); switchPreset(Math.max(0, preset-1)); break;
+      case 'ArrowDown': case ']': e.preventDefault(); switchPreset(Math.min(255, preset+1)); break;
+      case '/':                   e.preventDefault(); focusPresetSearch(); break;
+    }
+  });
 }
 
 function switchPreset(idx){
@@ -2506,7 +2578,13 @@ function renderLoopDefsPanel(){
   });
 }
 
-// ── Global ties ───────────────────────────────────────────────────────────────
+// ── Global ties (write to the device immediately, no Send) ─────────────────────
+const TIE_IDS = ['tie-front_rear','tie-in1_in2','tie-in1_out2','tie-in2_out3'];
+let _tiesConfirmed = false;                 // confirm only once per session
+let _tiesPrev = null;                       // last-known-good values (to restore on cancel)
+function _tieSnapshot(){ return TIE_IDS.map(id=>document.getElementById(id).value); }
+function _tieRestore(prev){ if(prev) TIE_IDS.forEach((id,i)=>{ document.getElementById(id).value = prev[i]; }); }
+
 async function loadTies(){
   try{
     const r = await fetch('/api/global_ties').then(r=>r.json());
@@ -2520,12 +2598,21 @@ async function loadTies(){
     document.getElementById('tie-in1_in2').value   = t.in1_in2   ? '1' : '0';
     document.getElementById('tie-in1_out2').value  = t.in1_out2  ? '1' : '0';
     document.getElementById('tie-in2_out3').value  = t.in2_out3  ? '1' : '0';
+    _tiesPrev = _tieSnapshot();
     if(st) st.textContent = '';
   }catch(e){}
 }
 
 async function saveTies(){
-  if(!midiOK){ uiToast('Connect to the Router first.','err'); return; }
+  if(!midiOK){ uiToast('Connect to the Router first.','err'); _tieRestore(_tiesPrev); return; }
+  // These write to hardware immediately — confirm the first change each session.
+  if(!_tiesConfirmed){
+    const ok = await uiConfirm('Wiring ties write to the device immediately (there is no '
+      + 'Send step). Apply this change now?', {title:'Live change', okText:'Apply to device'});
+    if(!ok){ _tieRestore(_tiesPrev); return; }
+    _tiesConfirmed = true;
+  }
+  const cur = _tieSnapshot();
   const body = {
     ties: {
       front_rear: document.getElementById('tie-front_rear').value === '1',
@@ -2539,9 +2626,11 @@ async function saveTies(){
     body:JSON.stringify(body)}).then(r=>r.json());
   const st = document.getElementById('tie-status');
   if(r.ok){
-    if(st){ st.textContent = `✓ Ties sent (${r.bytes} B)`; st.style.color='#44cc44'; }
+    _tiesPrev = cur;                     // new known-good baseline
+    if(st){ st.textContent = `✓ Ties written to device (${r.bytes} B)`; st.style.color='#44cc44'; }
     showBanner(`✓ Global ties updated (${r.bytes} B)`, '#44cc44', 2500);
   } else {
+    _tieRestore(_tiesPrev);              // write failed — put the dropdown back
     if(st){ st.textContent = `✗ ${r.error||'failed'}`; st.style.color='#cc4444'; }
   }
   refreshLog();
