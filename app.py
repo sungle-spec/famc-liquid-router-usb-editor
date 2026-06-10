@@ -788,6 +788,29 @@ def api_csrf():
         abort(403)
     return jsonify({'token': CSRF_TOKEN})
 
+# ── Connection state — single source of truth for the header badge ─────────────
+# The badge must never disagree with reality (it's the user's "am I about to write
+# to live hardware?" signal). The server owns one state; the client renders only it.
+_connected = False      # True once we've successfully read the device this session
+
+def conn_state():
+    port = usb_find_port()
+    return {'connected': bool(_connected and port),
+            'port': port,
+            'presets': len(dump_map),
+            'source': aux_source,
+            'loaded': bool(dump_map)}
+
+def emit_conn_state():
+    try: socketio.emit('conn_state', conn_state())
+    except Exception: pass
+
+@app.route('/api/state')
+def api_state():
+    if not _is_local_request():
+        abort(403)
+    return jsonify(conn_state())
+
 @app.route('/')
 def index(): return render_template_string(HTML)
 
@@ -810,10 +833,15 @@ def api_ports():
 @require_local_csrf
 def api_connect():
     # For the USB editor, "connect" = handshake + pull + decode the whole dump.
+    global _connected
     try:
         n, port = usb_load()
+        _connected = True
+        emit_conn_state()
         return jsonify({'out': True, 'in': True, 'loaded': n, 'port': port})
     except Exception as e:
+        _connected = False
+        emit_conn_state()
         log('error', str(e))
         return jsonify({'out': False, 'in': False, 'error': str(e)})
 
@@ -914,6 +942,7 @@ def api_aux_source():
         return jsonify({'source': aux_source, 'live_available': _live_aux is not None})
     want = (request.json or {}).get('source', 'live')
     src = apply_aux_source('live' if want == 'live' else 'reference')
+    emit_conn_state()
     return jsonify({'ok': True, 'source': src, 'live_available': _live_aux is not None,
                     'loopdefs': loopdefs,
                     'ties': decode_global_ties(dump_raw) if dump_raw else None})
@@ -1010,9 +1039,10 @@ def api_restore_all():
 @app.route('/api/clear',methods=['POST'])
 @require_local_csrf
 def api_clear():
-    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source
+    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source,_connected
     dump_msgs=[]; dump_map={}
-    _din_pristine=b''; _live_aux=None; aux_source='live'
+    _din_pristine=b''; _live_aux=None; aux_source='live'; _connected=False
+    emit_conn_state()
     return jsonify({'ok':True})
 
 @app.route('/api/send_raw',methods=['POST'])
@@ -1924,6 +1954,62 @@ window.__csrfReady = fetch('/api/csrf').then(r=>r.json())
   };
 })();
 
+// ── In-page modal + toast (replace native confirm()/alert(), which freeze the
+//    JS event loop + Socket.IO heartbeat — dangerous during a serial write) ─────
+(function () {
+  if (window.uiConfirm) return;
+  const css = `
+  .ui-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;
+    align-items:center;justify-content:center;z-index:9999;font-family:inherit}
+  .ui-modal{background:#1c1c1c;border:1px solid #3a3a3a;border-radius:8px;min-width:320px;
+    max-width:460px;box-shadow:0 12px 40px rgba(0,0,0,.5);overflow:hidden}
+  .ui-modal-body{padding:20px 22px;color:#d8d8d8;font-size:14px;line-height:1.5}
+  .ui-modal-title{font-weight:600;color:#fff;margin-bottom:8px;font-size:15px}
+  .ui-modal-actions{display:flex;gap:10px;justify-content:flex-end;padding:14px 18px;
+    background:#161616;border-top:1px solid #2a2a2a}
+  .ui-btn{padding:8px 16px;border-radius:6px;border:1px solid #3a3a3a;background:#2a2a2a;
+    color:#ddd;cursor:pointer;font-size:13px;font-family:inherit}
+  .ui-btn:hover{background:#333}
+  .ui-btn-primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  .ui-btn-primary:hover{background:#1d4ed8}
+  .ui-btn-danger{background:#b91c1c;border-color:#b91c1c;color:#fff}
+  .ui-btn-danger:hover{background:#991b1b}
+  .ui-toast-wrap{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9998;
+    display:flex;flex-direction:column;gap:8px;align-items:center}
+  .ui-toast{background:#222;border:1px solid #3a3a3a;color:#eee;padding:11px 18px;
+    border-radius:6px;font-size:13px;font-family:inherit;box-shadow:0 6px 20px rgba(0,0,0,.4);max-width:80vw}
+  .ui-toast.err{border-color:#b91c1c} .ui-toast.ok{border-color:#15803d}`;
+  const style = document.createElement('style'); style.textContent = css; document.head.appendChild(style);
+  let toastWrap;
+  window.uiToast = function (msg, kind='', ms=3200) {
+    if (!toastWrap) { toastWrap = document.createElement('div'); toastWrap.className='ui-toast-wrap'; document.body.appendChild(toastWrap); }
+    const t = document.createElement('div'); t.className = 'ui-toast'+(kind?' '+kind:''); t.textContent = String(msg);
+    toastWrap.appendChild(t);
+    setTimeout(()=>{ t.style.transition='opacity .25s'; t.style.opacity='0'; setTimeout(()=>t.remove(),260); }, ms);
+  };
+  window.uiConfirm = function (msg, opts={}) {
+    return new Promise((resolve)=>{
+      const b = document.createElement('div'); b.className='ui-modal-backdrop';
+      const danger = !!opts.danger;
+      b.innerHTML = `<div class="ui-modal" role="dialog" aria-modal="true">
+        <div class="ui-modal-body">${opts.title?'<div class="ui-modal-title"></div>':''}<div class="ui-modal-msg"></div></div>
+        <div class="ui-modal-actions"><button class="ui-btn ui-cancel"></button>
+        <button class="ui-btn ${danger?'ui-btn-danger':'ui-btn-primary'} ui-ok"></button></div></div>`;
+      if (opts.title) b.querySelector('.ui-modal-title').textContent = opts.title;
+      b.querySelector('.ui-modal-msg').textContent = String(msg);
+      b.querySelector('.ui-cancel').textContent = opts.cancelText || 'Cancel';
+      b.querySelector('.ui-ok').textContent = opts.okText || 'OK';
+      function close(v){ document.removeEventListener('keydown', onKey); b.remove(); resolve(v); }
+      function onKey(e){ if(e.key==='Escape') close(false); if(e.key==='Enter') close(true); }
+      b.querySelector('.ui-ok').addEventListener('click', ()=>close(true));
+      b.querySelector('.ui-cancel').addEventListener('click', ()=>close(false));
+      b.addEventListener('click', e=>{ if(e.target===b) close(false); });
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(b); b.querySelector('.ui-ok').focus();
+    });
+  };
+})();
+
 const sock = io();
 let preset = 0;                // current preset index 0-255
 let conns  = [];               // [{in_ch,out_ch,color}]
@@ -1946,6 +2032,15 @@ let pstate = {
 // In-memory cache of unsaved edits per preset: { idx -> {conns, pstate} }
 // Persists when user navigates between preset tabs.
 let dirtyCache = {};
+// Per-preset snapshot of the state EXACTLY as last read from / written to the
+// device. The dirty ● is a pure function of (current snapshot != pristine), so
+// it can never get stuck and never false-fires on a plain load. Set only on the
+// fresh-from-device path in loadPreset() and after a successful Send.
+let pristineCache = {};
+
+function snapEqual(a, b){
+  return !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
+}
 
 function snapshotCurrent(){
   // Capture any text inputs back into pstate before stashing
@@ -2018,8 +2113,10 @@ async function init() {
   buildTabs();
   buildNameInputs();
   await usbStatus();
+  await refreshConnState();     // badge reflects real server state on load (T03)
   await loadPreset();
   setInterval(refreshLog, 6000);
+  setInterval(refreshConnState, 5000);   // keep badge honest (e.g. cable pulled)
 }
 
 // ── Panels ────────────────────────────────────────────────────────────────────
@@ -2083,8 +2180,15 @@ function buildTabs() {
 
 function switchPreset(idx){
   if(idx === preset) return;
-  // Stash current preset's state before leaving
-  dirtyCache[preset] = snapshotCurrent();
+  // Stash the outgoing preset's state ONLY if it genuinely differs from the
+  // pristine baseline — otherwise leaving an untouched preset would falsely
+  // mark it dirty. (This was the root cause of the stuck/false ● dots.)
+  const snap = snapshotCurrent();
+  if(pristineCache[preset] && snapEqual(snap, pristineCache[preset])){
+    delete dirtyCache[preset];
+  } else if(pristineCache[preset]){
+    dirtyCache[preset] = snap;
+  }
   preset = idx;
   buildTabs();
   loadPreset();
@@ -2116,6 +2220,30 @@ function updateDisp(){
   }
 }
 
+// ── Connection badge — rendered ONLY from the server's conn_state (single source
+//    of truth). Never set #conn-lbl/#led/#dump-status from anywhere else. ────────
+function renderConnState(s){
+  s = s || {};
+  midiOK = !!s.connected;
+  const led  = document.getElementById('led');
+  const lbl  = document.getElementById('conn-lbl');
+  const dump = document.getElementById('dump-status');
+  if(led)  led.className = 'led' + (s.connected ? ' on' : '');
+  if(lbl){
+    lbl.textContent = s.connected ? ('connected — ' + (s.port||'').split('/').pop()) : 'not connected';
+    lbl.style.color = s.connected ? '#44cc44' : '#556655';
+  }
+  if(dump){
+    dump.textContent = s.loaded
+      ? (s.presets + ' presets · ' + (s.source==='live' ? 'live' : 'capture-time'))
+      : 'no dump loaded';
+  }
+}
+sock.on('conn_state', renderConnState);
+async function refreshConnState(){
+  try{ renderConnState(await fetch('/api/state').then(r=>r.json())); }catch(e){}
+}
+
 // ── USB connection ────────────────────────────────────────────────────────────
 async function usbStatus(){
   const d = await fetch('/api/ports').then(r=>r.json());
@@ -2133,9 +2261,8 @@ async function connectUSB(){
   const r=await fetch('/api/connect',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).then(r=>r.json());
   midiOK=r.out!==false;
-  document.getElementById('led').className='led'+(midiOK?' on':'');
-  document.getElementById('conn-lbl').textContent=midiOK?('connected — '+(r.loaded||0)+' presets'):'not connected';
-  document.getElementById('conn-lbl').style.color=midiOK?'#44cc44':'#556655';
+  // The server emits conn_state; reflect it now too (covers the immediate render).
+  await refreshConnState();
   if(midiOK){
     // USB connect also pulled & decoded the whole dump — refresh names, tabs, preset.
     try{
@@ -2143,7 +2270,7 @@ async function connectUSB(){
       if(n.preset && n.preset.length) names.preset=n.preset;
       buildTabs(); buildNameInputs();
     }catch(e){}
-    dirtyCache={};
+    dirtyCache={}; pristineCache={};   // fresh device read — reset baselines
     // Connect re-pulled live loop-defs + ties; refresh them and the source toggle.
     try{
       const l=await fetch('/api/loopdefs').then(r=>r.json());
@@ -2155,8 +2282,9 @@ async function connectUSB(){
     await loadPreset();
     if(typeof msg==='function') msg('✓ Read '+(r.loaded||0)+' presets over USB','#44cc44',3000);
   } else {
-    alert('USB connect failed: '+(r.error||'unknown')+
-          '\n\nCheck: Router plugged in via USB-B, powered on, on its normal screen (press [sel] to exit Editor Mode).');
+    uiToast('USB connect failed: '+(r.error||'unknown')+
+          ' — check the Router is plugged in, powered on, and on its normal screen (press [sel] to exit Editor Mode).',
+          'err', 7000);
   }
   refreshLog();
 }
@@ -2209,6 +2337,8 @@ async function loadPreset(){
   document.getElementById('sb-c').textContent=conns.length;
   document.getElementById('sb-a').textContent=new Set(conns.map(c=>c.out_ch)).size;
   document.getElementById('unsaved').textContent='';
+  // Capture the pristine baseline now that the UI reflects the device's values.
+  pristineCache[preset] = snapshotCurrent();
   updateDisp();
 }
 
@@ -2312,7 +2442,7 @@ async function setSlotSpill(loopNum, value){
   // Update the loop def and immediately transmit it so the device stays
   // in sync — this is the same behaviour as editing Spill in the Loops panel.
   if(!midiOK){
-    alert('Connect to the Router first — click Connect.');
+    uiToast('Connect to the Router first — click Connect.','err');
     renderLoopGroups();  // revert the UI change
     return;
   }
@@ -2336,7 +2466,7 @@ async function setSlotSpill(loopNum, value){
     renderLoopGroups();
     renderLoopDefsPanel();
   } else {
-    alert('Spill update failed: ' + (r.error||'unknown'));
+    uiToast('Spill update failed: ' + (r.error||'unknown'),'err');
     renderLoopGroups();
   }
   refreshLog();
@@ -2395,7 +2525,7 @@ async function loadTies(){
 }
 
 async function saveTies(){
-  if(!midiOK){ alert('Connect to the Router first.'); return; }
+  if(!midiOK){ uiToast('Connect to the Router first.','err'); return; }
   const body = {
     ties: {
       front_rear: document.getElementById('tie-front_rear').value === '1',
@@ -2487,7 +2617,7 @@ function renderDevice(){
 }
 
 async function saveLoopDef(idx){
-  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
+  if(!midiOK){uiToast('Connect to the Router first — click Connect.','err');return;}
   const body = {
     idx: idx,
     full_name: document.getElementById('ld-name-'+idx).value,
@@ -2505,7 +2635,7 @@ async function saveLoopDef(idx){
     // Also refresh Loop Group tables — loop names may have changed
     renderLoopGroups();
   } else {
-    alert('Failed: ' + (r.error||'unknown'));
+    uiToast('Failed: ' + (r.error||'unknown'),'err');
   }
   refreshLog();
 }
@@ -2562,13 +2692,16 @@ function markDirty(){
   pstate.mode      = document.getElementById('pp-mode').value;
   // Update the tabs if name changed
   names.preset[preset] = pstate.name_full || ('Preset '+(preset+1));
-  // Stash a snapshot into the dirty cache so it survives preset switching
-  dirtyCache[preset] = snapshotCurrent();
-  msg('⚠ Unsaved','#ffcc00');
+  // Stash a snapshot so edits survive preset switching — but if the edit brings
+  // the preset back to its pristine baseline, it's no longer dirty.
+  const snap = snapshotCurrent();
+  const clean = pristineCache[preset] && snapEqual(snap, pristineCache[preset]);
+  if(clean){ delete dirtyCache[preset]; } else { dirtyCache[preset] = snap; }
+  msg(clean ? '↩ Matches device' : '⚠ Unsaved', clean ? '#888' : '#ffcc00');
   const activeTab = document.querySelector('.ptab.act');
   if(activeTab){
-    activeTab.classList.add('dirty');
-    activeTab.textContent = '● ' +
+    activeTab.classList.toggle('dirty', !clean);
+    activeTab.textContent = (clean ? '' : '● ') +
       (preset+1).toString().padStart(3,'0') + ' ' + names.preset[preset];
   }
   updateDisp();
@@ -2697,17 +2830,18 @@ function statsUpdate(){
 }
 
 // ── Toolbar actions ───────────────────────────────────────────────────────────
-function clearAll(){if(!confirm('Clear all connections for this preset?'))return;conns=[];buildJacks();drawCables();msg('Cleared','#ffcc00');}
+async function clearAll(){if(!(await uiConfirm('Clear all connections for this preset?',{okText:'Clear',danger:true})))return;conns=[];buildJacks();drawCables();markDirty();msg('Cleared','#ffcc00');}
 function make1to1(){conns=Array.from({length:16},(_,i)=>({in_ch:i+1,out_ch:i+1,color:COLORS[i%16]}));buildJacks();msg('⚠ 1:1 set','#ffcc00');}
 function clearPreset(){clearAll();}
 
 // Reset the CURRENT preset's every field to factory defaults (the decoded
 // factory pattern). Staged only — user reviews then clicks Send to LR.
-function resetPresetDefaults(){
+async function resetPresetDefaults(){
   const num = (preset+1).toString().padStart(3,'0');
-  if(!confirm('Reset preset #'+num+' to factory defaults?\n\n'
+  if(!(await uiConfirm('Reset preset #'+num+' to factory defaults?\n\n'
     +'Name "Preset #'+num+'", Loop mode, no routes, trims 0, gains 127, '
-    +'no amp overrides, empty loop groups.\n\nStaged only — review, then Send to LR.'))return;
+    +'no amp overrides, empty loop groups.\n\nStaged only — review, then Send to LR.',
+    {title:'Reset preset', okText:'Reset', danger:true})))return;
   conns = [];
   pstate = {
     name_full: 'Preset #'+num,
@@ -2760,11 +2894,11 @@ function syncAuxSourceUI(source, liveAvailable){
 }
 
 function copyConns(){copied=JSON.parse(JSON.stringify(conns));msg('Copied','#44cc44',2000);}
-function pasteConns(){if(!copied){alert('Nothing copied');return;}conns=JSON.parse(JSON.stringify(copied));buildJacks();markDirty();msg('⚠ Pasted','#ffcc00');}
+function pasteConns(){if(!copied){uiToast('Nothing copied','err');return;}conns=JSON.parse(JSON.stringify(copied));buildJacks();markDirty();msg('⚠ Pasted','#ffcc00');}
 
-function discardEdits(){
+async function discardEdits(){
   if(!dirtyCache[preset]){msg('Nothing to revert','#888',2000);return;}
-  if(!confirm(`Discard unsaved edits to preset ${preset+1}?`)) return;
+  if(!(await uiConfirm(`Discard unsaved edits to preset ${preset+1}?`,{okText:'Discard',danger:true}))) return;
   delete dirtyCache[preset];
   loadPreset();
   buildTabs();
@@ -2779,7 +2913,7 @@ window.addEventListener('beforeunload', (e)=>{
 });
 
 async function sendPreset(){
-  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
+  if(!midiOK){uiToast('Connect to the Router first — click Connect.','err');return;}
   // Capture latest inputs
   pstate.name_full = document.getElementById('pp-name').value;
   pstate.name_nick = document.getElementById('pp-nick').value;
@@ -2803,12 +2937,14 @@ async function sendPreset(){
   if(r.ok){
     msg(`✓ Written (${r.bytes}B)`,'#44cc44',3000);
     showBanner(`✓ Preset ${preset+1} sent (${r.bytes} bytes)`, '#44cc44', 3000);
-    // Clear dirty state for this preset — it's now in sync with the device
+    // The device now matches the staged state — make THIS the pristine baseline
+    // and clear dirty, so the ● reflects reality (no longer different from device).
+    pristineCache[preset] = snapshotCurrent();
     delete dirtyCache[preset];
     buildTabs();
   } else {
     const err = r.error || 'unknown error — check the Log tab';
-    alert('Send failed: '+err);
+    uiToast('Send failed: '+err,'err');
     showBanner('✗ Send failed: '+err, '#cc4444', 6000);
   }
   refreshLog();
@@ -2822,7 +2958,7 @@ async function onJSONFile(input){
   try{
     const text=await file.text();
     const snap=JSON.parse(text);
-    if(!snap.presets){alert('Invalid config file');return;}
+    if(!snap.presets){uiToast('Invalid config file','err');return;}
     if(snap.names){
       names=snap.names;
       await fetch('/api/names',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(names)});
@@ -2832,7 +2968,7 @@ async function onJSONFile(input){
     await loadPreset();
     showPanel('routes');
     msg('✓ Loaded '+file.name,'#44cc44',3000);
-  }catch(e){alert('Failed: '+e.message);}
+  }catch(e){uiToast('Failed: '+e.message,'err');}
   input.value='';
 }
 
@@ -2898,21 +3034,22 @@ async function onSYXFile(input){
 
 async function restoreAll(){
   const s=await fetch('/api/summary').then(r=>r.json());
-  if(!s.total){alert('Load a .syx file first');return;}
-  if(!midiOK){alert('Connect to the Router first — click Connect.');return;}
+  if(!s.total){uiToast('Load a .syx file first','err');return;}
+  if(!midiOK){uiToast('Connect to the Router first — click Connect.','err');return;}
   // ~150ms/message × 440 messages ≈ 66 seconds. Warn the user.
   const seconds = Math.ceil(s.total * 0.15);
-  if(!confirm(`Send all ${s.total} messages to device?\n`
-    +`This overwrites all presets and takes ~${seconds} seconds.\n`
-    +`Progress will display in the header banner.`)) return;
+  if(!(await uiConfirm(`Sync All rewrites EVERY record on the device (all ${s.total} messages) `
+    +`from the loaded reference. Any preset that has drifted from it will be reverted. `
+    +`Takes ~${seconds}s; progress shows in the header. Continue?`,
+    {title:'Destructive — rewrite everything', okText:`Rewrite all`, danger:true}))) return;
   const r=await fetch('/api/restore_all',{method:'POST'}).then(r=>r.json());
   // The banner is updated via socketio events, but also show a summary alert.
-  if(!r.ok) alert('Restore failed: '+(r.error||'unknown'));
+  if(!r.ok) uiToast('Restore failed: '+(r.error||'unknown'),'err');
   refreshLog();
 }
 
 async function clearDump(){
-  if(!confirm('Clear loaded SysEx data?'))return;
+  if(!(await uiConfirm('Clear loaded SysEx data?',{okText:'Clear',danger:true})))return;
   await fetch('/api/clear',{method:'POST'});
   document.getElementById('syx-status').textContent='';
   conns=[]; buildJacks(); drawCables();
@@ -2945,7 +3082,7 @@ async function saveNames(){
   names.out=Array.from({length:16},(_,i)=>document.getElementById('on'+i)?.value||(names.out[i]||'Out'+(i+1)));
   await fetch('/api/names',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(names)});
   buildTabs(); buildJacks();
-  alert('Names saved');
+  uiToast('Names saved','ok');
 }
 
 // ── Misc ──────────────────────────────────────────────────────────────────────
