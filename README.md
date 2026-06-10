@@ -12,6 +12,9 @@ project reverse-engineered the device's USB protocol and rebuilt the editor arou
 > [famc-liquid-router-a16-editor](https://github.com/sungle-spec/famc-liquid-router-a16-editor).
 > This repo is the USB-direct variant and the home of the USB reverse-engineering work.
 
+> 📖 **New here? Read the [User Guide](USER_GUIDE.md)** — concepts, first-time USB setup, a UI
+> tour, worked rig examples and troubleshooting, starting from zero.
+
 ## Status
 
 | Phase | State |
@@ -87,6 +90,7 @@ display between the live device read and the bundled capture-time reference.
 | Path | What |
 |---|---|
 | `app.py` | the USB Direct editor (Flask, port 5005, self-contained) |
+| `USER_GUIDE.md` | **comprehensive user manual** — concepts, setup, UI tour, worked examples, troubleshooting |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
 | `FORUM_POST.md` | shareable write-up: running the LF+ Editor natively on Apple Silicon |
 | `TODO.md` | detailed next-steps |
