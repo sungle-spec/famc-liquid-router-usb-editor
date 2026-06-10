@@ -1,0 +1,70 @@
+/* Patch 07 — Toolbar button colour semantics (P2)
+ *
+ * PROBLEM: Clear Settings, Reset Preset, Presets, Define Loops, Settings all
+ * share the same RED danger styling, but only Clear/Reset are destructive --
+ * Presets/Define Loops/Settings are pure navigation. Meanwhile the genuinely
+ * destructive "Sync All" (rewrites all 256 device presets) is BLUE. The colour
+ * system is inverted from the actual risk.
+ *
+ * RULE:
+ *   red    = destructive, must confirm  (Clear Settings, Reset Preset, Sync All)
+ *   blue   = primary safe write         (Send to LR)
+ *   neutral= navigation / no side effect (Presets, Define Loops, Settings, Open, Save, Connect-when-idle)
+ *
+ * HOW TO USE: give each toolbar button one of these classes and include this CSS.
+ * Replace the blanket red styling on the nav buttons.
+ */
+
+.tb-btn{
+  /* base neutral button -- use for Open, Save, Presets, Define Loops, Settings */
+  background:#2b2b2b;
+  border:1px solid #3d3d3d;
+  color:#d6d6d6;
+}
+.tb-btn:hover{ background:#353535; }
+
+.tb-btn--primary{
+  /* the one safe write you do constantly: Send to LR */
+  background:#2563eb;
+  border-color:#2563eb;
+  color:#fff;
+}
+.tb-btn--primary:hover{ background:#1d4ed8; }
+
+.tb-btn--danger{
+  /* destructive + must be confirmed: Clear Settings, Reset Preset, Sync All */
+  background:#b91c1c;
+  border-color:#b91c1c;
+  color:#fff;
+}
+.tb-btn--danger:hover{ background:#991b1b; }
+
+/* Optional: a subtle "live / writes immediately" pill for the wiring-tie controls
+   (see Patch 08). */
+.live-pill{
+  display:inline-block;
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:.04em;
+  padding:1px 6px;
+  border-radius:999px;
+  background:#7c2d12;
+  color:#fed7aa;
+  border:1px solid #9a3412;
+  vertical-align:middle;
+  margin-left:6px;
+}
+
+/*
+ * Class assignment (apply in the HTML):
+ *   Open .............. tb-btn
+ *   Save .............. tb-btn
+ *   Clear Settings .... tb-btn--danger   (+ uiConfirm)
+ *   Reset Preset ...... tb-btn--danger   (+ uiConfirm)   [stages only, but still a big change]
+ *   Presets ........... tb-btn           (navigation)
+ *   Define Loops ...... tb-btn           (navigation)
+ *   Settings .......... tb-btn           (navigation)
+ *   Send to LR ........ tb-btn--primary  (writes to device, but expected)
+ *   Sync All .......... tb-btn--danger   (+ uiConfirm, danger:true)  <-- currently mis-coloured blue
+ *   Connect ........... tb-btn           (tb-btn--primary only while disconnected, optional)
+ */
