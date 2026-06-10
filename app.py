@@ -1092,16 +1092,16 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
 .main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;background:#0e0e0e}
 
 /* === Preset rail (vertical scrollable column) ================================ */
-.ptabs{width:166px;flex-shrink:0;background:linear-gradient(180deg,#161616,#0a0a0a);
+.ptabs{width:188px;flex-shrink:0;background:linear-gradient(180deg,#161616,#0a0a0a);
   border-right:1px solid #000;display:flex;flex-direction:column;overflow-y:auto;
   overflow-x:hidden;box-shadow:inset -1px 0 0 #2a2a2a}
-.ptabs::-webkit-scrollbar{width:6px}
-.ptabs::-webkit-scrollbar-thumb{background:#333}
-.ptabs-hd{position:sticky;top:0;z-index:1;padding:4px 9px;font-size:9px;
+.ptabs::-webkit-scrollbar{width:7px}
+.ptabs::-webkit-scrollbar-thumb{background:#333;border-radius:3px}
+.ptabs-hd{position:sticky;top:0;z-index:1;padding:7px 11px;font-size:9px;
   font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:#888;
   background:linear-gradient(180deg,#1e1e1e,#141414);border-bottom:1px solid #000}
-.ptab{padding:3px 9px;color:#777;font-size:10px;cursor:pointer;
-  border-bottom:1px solid #131313;border-left:3px solid transparent;
+.ptab{padding:6px 11px;color:#888;font-size:11px;line-height:1.3;cursor:pointer;
+  border-bottom:1px solid #161616;border-left:3px solid transparent;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   font-family:'Courier New',monospace;display:block}
 .ptab:hover{color:#ddd;background:#1a1a1a}
