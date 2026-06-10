@@ -1100,7 +1100,8 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--tx);
 .ptabs-hd{position:sticky;top:0;z-index:1;padding:7px 11px;font-size:9px;
   font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:#888;
   background:linear-gradient(180deg,#1e1e1e,#141414);border-bottom:1px solid #000}
-.ptab{padding:9px 12px;color:#b4b4b4;font-size:12px;line-height:1.4;cursor:pointer;
+.ptab{padding:13px 12px;color:#b4b4b4;font-size:12px;line-height:1.6;cursor:pointer;
+  min-height:20px;box-sizing:content-box;
   border-bottom:1px solid #1c1c1c;border-left:3px solid transparent;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   font-family:'Courier New',monospace;display:block}
