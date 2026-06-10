@@ -74,16 +74,17 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
 ---
 
 ## Reference state (where we left off)
-- Read editor **works and is visually verified** end-to-end; the **v6 format is now
-  fully mapped** (name/nick/mode/routing/gains/trims/amps/loop-groups). Phase 3
-  (writes) is the only remaining development work.
-- Matched reference dumps committed: `lr_v6_phase1`/`lr_din_phase1` (defaults) and
-  `lr_v6_tg`/`lr_din_tg` (preset 256 with distinctive trim/gain/amp values).
-- Step-2 mapping snapshots: `scripts/ARTIFACTS/step2_*.bin` (before, amp_base,
-  loop255_test, loop255_initoff) — pair with `scripts/step2_diff.py`.
+- **`app.py` is a full one-cable USB read/write editor** (port 5005). v6 format fully
+  mapped; every per-preset field writes correctly and surgically. The original MIDI
+  editor (other repo) is untouched. Remaining: ties/loop-def write verification, Sync-All,
+  housekeeping.
+- Matched reference dumps committed: `lr_v6_phase1`/`lr_din_phase1` (this device, real
+  presets) and `lr_v6_tg`/`lr_din_tg` (preset 256 with distinctive trim/gain/amp values).
+  `lr_din_phase1.syx` is the editor's **write-base reference**.
+- Step-2 + write snapshots: `scripts/ARTIFACTS/step2_*.bin` — pair with
+  `scripts/step2_diff.py`; write harness `scripts/lr_usb_write.py`.
 - Protocol capture from the live LF+ Editor: `scripts/ARTIFACTS/lf_protocol_capture.txt`.
-- `app.py` here = read-only; the original MIDI editor (other repo) is untouched.
 - **Scratch presets hold test data:** #256 (ch3 trim=10, ch7 gain=104) and #255
-  (GRP-1 slot-1 = Loop #005, init OFF). Clear on the front panel or in Phase 3.
+  (GRP-1 slot-1 = Loop #005, init OFF). #250 is clean. Clear via the editor or front panel.
 - **Device gotcha:** to leave any front-panel menu, *hold EXIT* (3-5s). The Menu
   chord drops into `main - menu / A16 Ver 1.16` which only exits via hold-EXIT.

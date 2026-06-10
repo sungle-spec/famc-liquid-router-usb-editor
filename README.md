@@ -89,9 +89,11 @@ nothing, press **[sel]** on the device to return to its normal preset screen and
 
 ## Safety notes
 
-- **Writes** go only to the preset you Send (the packet's header carries the target index).
-  Start from a scratch preset if experimenting; full DIN + v6 backups live in
-  `scripts/ARTIFACTS/`. **Sync All to LR** is destructive — it rewrites every preset.
-- Loop *groups* are not written (read-only in the UI); the device keeps its own.
+- **Writes** are *surgical* — only the fields you actually changed go to the preset you
+  Send (the packet's header carries the target index). Start from a scratch preset if
+  experimenting; full DIN + v6 backups live in `scripts/ARTIFACTS/`. **Sync All to LR** is
+  destructive — it rewrites every preset.
+- Global ties and loop *definitions* write through the same path but aren't in the USB read
+  stream, so they're confirmed only by the device ACK (not yet round-trip-verified).
 - The EEPROM change is reversible and backed up.
 - Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.

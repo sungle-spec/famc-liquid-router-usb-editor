@@ -194,16 +194,15 @@ handles the serial port and plain `pyserial` is enough).
 
 - [x] Native serial port (EEPROM trick) — both devices
 - [x] Connection handshake + baud (230400) reverse-engineered and proven
-- [x] Full preset read over USB (`scripts/lr_usb.py`, 255/256 presets parsed)
+- [x] Full preset read over USB; **v6 parser complete** — name, nick, mode, routing,
+      trims, gains, **amps, loop-groups** all decoded and validated (`scripts/lr_v6.py`)
 - [x] LF+ Editor confirmed running natively on Apple Silicon via the same trick
-- [x] **Record-level v6 parser** — name, nick, mode, routing, **trims, gains** all
-      decoded and validated against DIN (`scripts/lr_v6.py`). 6 of 8 fields solid.
-- [ ] **v6 parser (last fields)** — amps (located at 155, encoding murky) and
-      loop-groups (need a loop assignment to diff). Both secondary.
-- [ ] **Flask editor integration** — add "USB Direct" as a transport alongside the
-      DIN/MIDI path, with a Settings toggle
-- [ ] **Write path** — replay-test the `F0 00 00 7A 00 <type> 01 …F7` write framing
-      on a safe preset, then enable saving over USB
-
-Once these land, the Router is a one-cable USB editor — no DIN cabling, no USB-MIDI
-interface.
+- [x] **`app.py` is a one-cable USB read/write editor** (port 5005) — no DIN, no MIDI
+      interface. Connect → handshake → pull v6 → edit → Send (device ACKs `f0 09 f7`)
+- [x] **Write path proven + wired**, with all three DIN-packet encoder bugs fixed
+      (gains `0xB9` hi-lo, loop byte = v6 `(init<<7)|loop_ref`, amps bitmaps `0x141`/`0x142`).
+      Every per-preset field writes correctly and surgically.
+- [ ] **Global ties (cmd-0E) + loop-definition writes** — wired through the same
+      transport (device ACKs), but they're **not in the v6 read stream**, so full
+      read-back verification needs a DIN Full MIDI Dump. Sync-All is destructive.
+- [ ] Housekeeping: prune duplicated USB files from the old repo; post `FORUM_POST.md`.
