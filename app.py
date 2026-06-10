@@ -123,7 +123,11 @@ LOOPDEF_COUNT  = 30
 LOOPDEF_NAME_OFF  = 0x0B   # 14 chars, (hi,lo) nibble ASCII
 LOOPDEF_NICK_OFF  = 0x27   # 8 chars,  (hi,lo) nibble ASCII
 LOOPDEF_SPILL_OFF = 0x38   # 1 byte, 0=NO, 1=YES
-LOOPDEF_CHAN_OFF  = 0x3C   # 1 byte, 0..15 = ch 1..16 (Send == Return, linked by firmware)
+# Channel is stored TWICE as (hi,lo) nibble pairs: Send at 0x39/0x3A, Return at
+# 0x3B/0x3C (probe-confirmed via USB read-back 2026-06-10). The A-16 links them
+# (Send == Return), so a write must set both. (Old code wrote only 0x3C = return lo.)
+LOOPDEF_CHAN_SEND_OFF = 0x39
+LOOPDEF_CHAN_RET_OFF  = 0x3B
 
 # Mode — confirmed via M1/M2/M3 dumps 2026-04-23: stored as a single byte
 # at +0x38 of each preset slot (this is the byte v10's encode_routing was
@@ -266,7 +270,7 @@ def decode_loopdef(data, idx):
         'full_name': decode_hilo_string(data, base + LOOPDEF_NAME_OFF, 14),
         'nick_name': decode_hilo_string(data, base + LOOPDEF_NICK_OFF, 8),
         'spill':     bool(data[base + LOOPDEF_SPILL_OFF]),
-        'channel':   (data[base + LOOPDEF_CHAN_OFF] & 0xF) + 1,  # 1..16
+        'channel':   decode_hilo_byte(data, base + LOOPDEF_CHAN_SEND_OFF) + 1,  # 1..16
     }
 
 def decode_all_loopdefs(data):
@@ -294,7 +298,8 @@ def splice_loopdef(data, idx, updates):
         out[base + LOOPDEF_SPILL_OFF] = 1 if updates['spill'] else 0
     if 'channel' in updates and updates['channel'] is not None:
         ch = max(1, min(16, int(updates['channel']))) - 1  # 0..15
-        out[base + LOOPDEF_CHAN_OFF] = ch
+        out[base + LOOPDEF_CHAN_SEND_OFF : base + LOOPDEF_CHAN_SEND_OFF + 2] = encode_hilo_byte(ch)
+        out[base + LOOPDEF_CHAN_RET_OFF  : base + LOOPDEF_CHAN_RET_OFF  + 2] = encode_hilo_byte(ch)
 
     # Return the just-modified buffer plus the per-def sysex packet slice
     pkt = bytes(out[base : base + LOOPDEF_STRIDE])

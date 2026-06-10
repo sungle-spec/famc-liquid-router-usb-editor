@@ -91,11 +91,22 @@ frame : F0 00 00 <MODEL> <DIR> .. <CMD> .. F7      (raw bytes; NOT MIDI — data
 | Purpose | Bytes (Router) |
 |---|---|
 | Connection handshake (enters Editor Mode) | `F0 00 00 7A 0F 0F C9 00 00 00 00 F7` |
-| Get-command CA | `F0 00 00 7A 0F 0F CA F7` |
-| Get-command 05 | `F0 00 00 7A 0F 0F 05 F7` |
-| Get-command 0D | `F0 00 00 7A 0F 0F 0D F7` |
-| Get-command 0F | `F0 00 00 7A 0F 0F 0F F7` |
-| Write (host→device) | `F0 00 00 7A 00 <type> 01 …F7` (types 01/09/0A seen) |
+| Get-command (data type) | `F0 00 00 7A 0F 0F <X> F7` |
+| Write (host→device) | `F0 00 00 7A 00 <type> 01 …F7` |
+
+**USB read commands (`<X>`), mapped 2026-06-10 by probing each individually:**
+
+| `<X>` | Returns | Format |
+|---|---|---|
+| `0x05` | the **256 presets** | 250-byte v6 records (`scripts/lr_v6.py`) |
+| `0x08` | the **30 loop definitions** | 60-byte records: name[0:14], nick[14:22], send-ch byte 23, return-ch byte 24 (0-indexed) |
+| `0x0B` | **global block** (ties + names) | 751 bytes; the 4 unbuffered-wiring ties pack into byte `0x70` |
+
+(`CA`/`0D`/`0F` returned nothing alone here — they may need the full editor sequence.)
+
+**Write types** (`F0 00 00 7A 00 <type> 01 …F7`): `0A` = preset (512B), `0C` = loop-def
+(132B), `0E` = global/ties record (512B). Each is the device's nibble-encoded format and
+is written verbatim from a DIN reference dump with edits spliced in; device ACKs `F0 09 F7`.
 
 On handshake the device replies `F0 05 00 7A …F7` and the front panel shows
 **"Editor Mode [sel] to exit"**. After the get-commands it streams all presets in
@@ -153,9 +164,10 @@ inherited from the cloned MIDI editor; both fixed and hardware-verified:
 | gains | `0xB9`+i*2 (was `0xB8` + lo-hi order — both wrong) | **(hi,lo)** nibble pair, 0–127; ch1 hi byte = loop-g2 slot-16's ignored odd byte |
 | loop g1 / g2 | `0x7A` / `0x9A`, 2 bytes/slot | **even byte = the v6 loop byte** `(init<<7)\|loop_ref`; odd byte ignored by the device |
 | amps | on-map `0x141`, off-map `0x142` (was per-amp `encode_hilo` at `0x140`) | bit (amp-1); v6 byte155 = `(0x141&0xF)<<4 \| (0x142&0xF)` |
+| loop-def channel | send `0x39/0x3A`, return `0x3B/0x3C` (hi,lo); was a single byte at `0x3C` = return-lo only | both written (A-16 links send==return) |
 
-All three RE'd by single-byte DIN probes (`set DIN[X]=0x0F` or `0x00`) over USB, reading
-the v6 dump back and watching which v6 byte/nibble moved.
+All RE'd by single-byte DIN probes (`set DIN[X]=0x0F`/`0x00`) over USB, reading the data
+back (v6 for presets, cmd `0x08` for loop-defs) and watching which byte/nibble moved.
 
 The v6 format is *cleaner* than DIN (plain bytes, no nibble packing) — notably its
 gains are **more reliable** than DIN's (the editor's DIN gain decoder has a
@@ -202,7 +214,13 @@ handles the serial port and plain `pyserial` is enough).
 - [x] **Write path proven + wired**, with all three DIN-packet encoder bugs fixed
       (gains `0xB9` hi-lo, loop byte = v6 `(init<<7)|loop_ref`, amps bitmaps `0x141`/`0x142`).
       Every per-preset field writes correctly and surgically.
-- [ ] **Global ties (cmd-0E) + loop-definition writes** — wired through the same
-      transport (device ACKs), but they're **not in the v6 read stream**, so full
-      read-back verification needs a DIN Full MIDI Dump. Sync-All is destructive.
+- [x] **Loop-def writes verified** (name + send/return channel) — read back over USB via
+      cmd `0x08`. Fixed the channel offsets (send `0x39/0x3A`, return `0x3B/0x3C` hi-lo;
+      old code wrote only `0x3C`).
+- [x] **Global-tie writes verified** — land + reflected in cmd `0x0B` byte `0x70`.
+- [x] **Sync-All** (restore all 440 records on one handshake) works; **caveat:** it rewrites
+      every record from the *reference* dump, so it reverts any preset that has drifted from
+      it — only use with a fresh reference.
 - [ ] Housekeeping: prune duplicated USB files from the old repo; post `FORUM_POST.md`.
+- [ ] *(nice-to-have)* read live loop-defs/ties into the editor via cmd `0x08`/`0x0B`
+      (currently shown from the capture-time DIN reference).

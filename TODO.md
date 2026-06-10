@@ -47,9 +47,13 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       overlapped loop-g2); (b) loop slot even byte = the v6 byte `(init<<7)|loop_ref`, odd byte
       ignored; (c) amps are bitmaps — on-map `0x141`, off-map `0x142`, not per-amp value bytes.
       name/trim/gains/amps/loops/routing all write surgically and read back correct.
-- [ ] **Untested-over-USB write types**: global ties (cmd-0E) and loop-def writes aren't
-      v6-readable, so verify by ACK + on-device check only. Restore-All streams all originals
-      on one handshake (best-effort ACK) — destructive.
+- [x] **Loop-def, global-tie, and Sync-All writes all verified over USB (2026-06-10).**
+      Discovered extra USB read commands — cmd `0x08` returns the 30 loop-defs, cmd `0x0B`
+      a 751-byte global block (ties at byte `0x70`). Loop-def name+channel writes confirmed
+      via cmd-0x08 read-back (fixed channel offsets `0x39`/`0x3B`); tie writes confirmed via
+      cmd-0x0B byte `0x70`; Sync-All streams all 440 records on one handshake → device
+      matches the reference exactly. **Sync-All caveat: reverts any preset drifted from the
+      reference dump** — only use with a fresh reference.
 - [x] Gain encoding fixed (2026-06-10): gains are **(hi,lo) pairs at `0xB9`** (was `0xB8`
       + lo-hi — both wrong, caused channel shift/corruption). All 16 channels write exact,
       verified alongside loops. Name-input post-reconnect desync: added a guard in
