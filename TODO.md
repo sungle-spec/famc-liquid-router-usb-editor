@@ -58,6 +58,12 @@ cable). All snapshots saved under `scripts/ARTIFACTS/step2_*.bin`.
       + lo-hi — both wrong, caused channel shift/corruption). All 16 channels write exact,
       verified alongside loops. Name-input post-reconnect desync: added a guard in
       `loadPreset` (drop stale dirty snapshot); couldn't reproduce the original heisenbug.
+- [x] **Live loop-def + tie read wired in (2026-06-10).** Connect now pulls cmd `0x08`
+      (30 loop-defs, raw-ASCII 60-byte records — name/nick/**spill** `0x16`/channel) and cmd
+      `0x0B` (global block — ties in byte `0x70`, hi/lo nibble = DIN tie byte-B/byte-C) via
+      `usb_pull_aux`, decodes them, and overlays onto the DIN write-base. Loop-def + tie
+      panels now reflect the **live device**, not the capture-time reference. Verified by a
+      full write→live-read→restore round-trip on loop #30 (`scripts/probe_spill.py`).
 - [ ] Scratch presets to tidy later: #256 (trim/gain), #255 (Loop #005). #250 restored clean.
 
 ## 4. USB editor UI polish — DONE (2026-06-10)

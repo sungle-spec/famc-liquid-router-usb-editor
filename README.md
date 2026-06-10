@@ -36,7 +36,8 @@ the USB serial link after the handshake.
    `/dev/cu.usbserial-…`. Reversible; EEPROM backed up.
 2. **The protocol.** The device speaks a raw framed-serial protocol at **230400 baud**
    (not the 31250 MIDI rate). A handshake puts it into Editor Mode; get-commands stream
-   all 256 presets back as fixed 250-byte records.
+   all 256 presets back as fixed 250-byte records, the 30 loop definitions (cmd `0x08`,
+   60-byte records), and a global block carrying the wiring ties (cmd `0x0B`).
 3. **The editor.** `app.py` is a Flask app: connect → handshake → pull dump → decode →
    render → edit → **send back** (the device ACKs `f0 09 f7`). The write base is a real
    DIN dump of this device (`scripts/ARTIFACTS/lr_din_phase1.syx`) with live preset state
@@ -93,7 +94,8 @@ nothing, press **[sel]** on the device to return to its normal preset screen and
   Send (the packet's header carries the target index). Start from a scratch preset if
   experimenting; full DIN + v6 backups live in `scripts/ARTIFACTS/`. **Sync All to LR** is
   destructive — it rewrites every preset.
-- Global ties and loop *definitions* write through the same path but aren't in the USB read
-  stream, so they're confirmed only by the device ACK (not yet round-trip-verified).
+- Global ties and loop *definitions* are read **live** from the device (get-commands
+  `0x08` and `0x0B`, separate from the v6 preset stream) and write back through the same
+  packet path — both round-trip-verified on hardware.
 - The EEPROM change is reversible and backed up.
 - Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.

@@ -562,6 +562,65 @@ def usb_pull_dump():
         finally:
             ser.close()
 
+# Live loop-defs + global ties read straight from the device (not the v6 preset
+# stream). Two extra get-commands, mapped 2026-06-10 against the DIN reference:
+#   cmd 0x08 → 30 loop-def records, 60 bytes each, RAW (not nibble) ASCII:
+#       +0x00 full name (14)   +0x0E nick (8)   +0x16 spill (0/1, probe-confirmed)
+#       +0x17 channel send (0-based)   +0x18 channel return   +0x19 assigned flag
+#   cmd 0x0B → 751-byte global block; byte 0x70 packs the two DIN tie nibbles:
+#       high nibble = DIN tie byte-B, low nibble = DIN tie byte-C (same bit logic).
+USB_LOOPDEF_REC = 60
+USB_TIES_OFF    = 0x70
+
+def usb_pull_aux():
+    """Pull the live loop-defs (cmd 0x08) and global block (cmd 0x0B) on ONE
+    handshake. Returns (loopdef_bytes, global_bytes). Each response is drained to
+    idle before the next command so the two binary blobs don't interleave."""
+    with _usb_lock:
+        ser = _usb_open()
+        try:
+            mk = lambda *body: bytes([0xF0, 0, 0, USB_MODEL, *body, 0xF7])
+            def drain():
+                buf = bytearray(); t0 = time.time(); last = t0
+                while time.time() - t0 < 6:
+                    n = ser.in_waiting; c = ser.read(n if n else 1)
+                    if c: buf.extend(c); last = time.time()
+                    elif buf and time.time() - last > 1.0: break
+                return bytes(buf)
+            ser.write(mk(0x0F, 0x0F, 0x08)); ser.flush(); ld = drain()
+            ser.write(mk(0x0F, 0x0F, 0x0B)); ser.flush(); gb = drain()
+            return ld, gb
+        finally:
+            ser.close()
+
+def decode_usb_loopdef(rec):
+    """Decode one 60-byte cmd-0x08 loop-def record (raw ASCII, not nibble)."""
+    return {
+        'full_name': rec[0:14].decode('ascii', 'replace').split('\x00')[0].rstrip(),
+        'nick_name': rec[0x0E:0x16].decode('ascii', 'replace').split('\x00')[0].rstrip(),
+        'spill':     bool(rec[0x16]),
+        'channel':   rec[0x17] + 1,        # stored 0-based → 1..16
+    }
+
+def decode_usb_loopdefs(raw):
+    n = len(raw) // USB_LOOPDEF_REC
+    return [decode_usb_loopdef(raw[i*USB_LOOPDEF_REC:(i+1)*USB_LOOPDEF_REC])
+            for i in range(min(LOOPDEF_COUNT, n))]
+
+def decode_usb_ties(raw):
+    """Decode global ties from the cmd-0x0B block. Byte 0x70 holds the two DIN
+    tie nibbles (hi = byte-B, lo = byte-C); reuse the same bit decode."""
+    if len(raw) <= USB_TIES_OFF:
+        return None
+    b1 = (raw[USB_TIES_OFF] >> 4) & 0xF    # DIN tie byte-B
+    b2 = raw[USB_TIES_OFF] & 0xF           # DIN tie byte-C
+    return {
+        'front_rear': bool(b2 & 0x01),
+        'in1_in2':    bool(b1 & 0x08),
+        'in1_out2':   (b2 & 0x06) == 0x02,
+        'in2_out3':   (b1 & 0x03) == 0x01,
+    }
+
 def _v6_records(dump):
     i = 0
     while i < len(dump) and dump[i] == 0xF0:          # skip the F0..F7 header msgs
@@ -605,14 +664,14 @@ def _v6_decode(rec):
 def usb_load():
     """Pull a live v6 dump over USB and build the editor model.
 
-    The v6 read gives decoded preset fields but no 512-byte write packet, and
-    nothing for global ties / loop-defs (not in the v6 stream). So we first load
-    a real DIN reference dump of this device — populating dump_raw (ties +
-    loop-defs), dump_msgs (Restore-All originals) and per-preset 'raw' write-base
-    packets — then overlay the LIVE v6 preset state on top for display. Each
-    preset keeps the DIN 'raw' as its write base; sendPreset() re-sends every
-    field, so live state + edits always win and the base only supplies the
-    header + un-decoded regions."""
+    The v6 read gives decoded preset fields but no 512-byte write packet. So we
+    first load a real DIN reference dump of this device — populating dump_raw,
+    dump_msgs (Restore-All originals) and per-preset 'raw' write-base packets —
+    then overlay LIVE state on top for display: the v6 stream supplies preset
+    fields, and two extra get-commands supply the rest — cmd 0x08 the 30 live
+    loop-defs, cmd 0x0B the live global ties (see usb_pull_aux). dump_raw stays
+    the write-base; sendPreset()/write_loopdef re-send every field, so live state
+    + edits always win and the base only supplies headers + un-decoded regions."""
     # 1) DIN reference -> dump_raw / dump_msgs / dump_map(with 'raw') / loopdefs
     try:
         load_bytes(open(DIN_REFERENCE, 'rb').read())
@@ -634,8 +693,30 @@ def usb_load():
                          'schema': 5, 'usb': True,
                          'raw': din_base.get(idx)}
         PRESET_NAMES[idx] = p['name']
-    log('success', f'USB Direct: {len(recs)} live presets from {port} '
-                   f'(write-base + ties/loop-defs from DIN reference)')
+    # 4) overlay LIVE loop-defs (cmd 0x08) + global ties (cmd 0x0B) onto the DIN
+    #    write-base, exactly as presets are overlaid: dump_raw stays the 512/132-
+    #    byte write reference, but its loop-def + tie fields now reflect the
+    #    device. Non-fatal — if the aux read fails we keep the DIN reference.
+    global dump_raw, loopdefs
+    try:
+        ld_raw, gb_raw = usb_pull_aux()
+        live_lds = decode_usb_loopdefs(ld_raw)
+        nr = bytes(dump_raw)
+        for i, ld in enumerate(live_lds):
+            nr, _ = splice_loopdef(nr, i, {
+                'full_name': ld['full_name'], 'nick_name': ld['nick_name'],
+                'spill': ld['spill'], 'channel': ld['channel']})
+        live_ties = decode_usb_ties(gb_raw)
+        nr = bytearray(nr)
+        if live_ties:
+            apply_global_ties(nr, live_ties)
+        dump_raw = bytes(nr)
+        loopdefs = decode_all_loopdefs(dump_raw)
+        log('success', f'USB Direct: {len(live_lds)} live loop-defs + ties '
+                       f'({"on" if live_ties and any(live_ties.values()) else "all default"})')
+    except Exception as e:
+        log('error', f'Live loop-def/tie read failed ({e}); using DIN reference for those')
+    log('success', f'USB Direct: {len(recs)} live presets from {port}')
     return len(recs), port
 
 # ── Flask ──────────────────────────────────────────────────────────────────────

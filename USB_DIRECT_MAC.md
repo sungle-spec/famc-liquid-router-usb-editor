@@ -99,8 +99,12 @@ frame : F0 00 00 <MODEL> <DIR> .. <CMD> .. F7      (raw bytes; NOT MIDI — data
 | `<X>` | Returns | Format |
 |---|---|---|
 | `0x05` | the **256 presets** | 250-byte v6 records (`scripts/lr_v6.py`) |
-| `0x08` | the **30 loop definitions** | 60-byte records: name[0:14], nick[14:22], send-ch byte 23, return-ch byte 24 (0-indexed) |
-| `0x0B` | **global block** (ties + names) | 751 bytes; the 4 unbuffered-wiring ties pack into byte `0x70` |
+| `0x08` | the **30 loop definitions** | 60-byte **raw-ASCII** records (not nibble): name `0x00:0x0E`, nick `0x0E:0x16`, **spill** `0x16` (0/1, probe-confirmed), send-ch `0x17`, return-ch `0x18` (0-indexed), assigned-flag `0x19` |
+| `0x0B` | **global block** (ties + names) | 751 bytes; the 4 unbuffered-wiring ties pack into byte `0x70` — **hi nibble = DIN tie byte-B, lo nibble = byte-C** (same bit decode) |
+
+Both are read **live** at connect (`usb_pull_aux` → `decode_usb_loopdefs` / `decode_usb_ties`)
+and overlaid onto the DIN write-base, so the loop-def and tie panels reflect the device, not
+the capture-time reference. Verified by full write→live-read→restore round-trip on loop #30.
 
 (`CA`/`0D`/`0F` returned nothing alone here — they may need the full editor sequence.)
 
@@ -221,6 +225,8 @@ handles the serial port and plain `pyserial` is enough).
 - [x] **Sync-All** (restore all 440 records on one handshake) works; **caveat:** it rewrites
       every record from the *reference* dump, so it reverts any preset that has drifted from
       it — only use with a fresh reference.
+- [x] **Live loop-defs/ties wired in (2026-06-10)** — connect now reads cmd `0x08`/`0x0B`
+      and overlays them onto the DIN write-base, so both panels reflect the device. Spill
+      byte (`0x16`) and the tie nibble-packing in byte `0x70` mapped against the reference;
+      full write→live-read→restore round-trip verified on loop #30.
 - [ ] Housekeeping: prune duplicated USB files from the old repo; post `FORUM_POST.md`.
-- [ ] *(nice-to-have)* read live loop-defs/ties into the editor via cmd `0x08`/`0x0B`
-      (currently shown from the capture-time DIN reference).
