@@ -125,6 +125,29 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
 - [ ] Both devices are at PID `0x6015` (working state). EEPROM backups in
       `scripts/ARTIFACTS/` if a revert is ever needed.
 
+## 6. Global device settings + rig docs (2026-06-12)
+- [x] **Official manual read end-to-end** (`<local folder>/
+      liquidrouter.pdf`): Global Menu pp. 34–38, full MIDI Implementation chart pp. 49–52
+      (loops switch via CC#37–68 by slot / **CC#71–100 by definition**; PC + CC#0 bank;
+      amps CC#17–20; gain CC#1–16; trim CC#21–36). Chart now mirrored in
+      `USER_GUIDE.md` appendix + `docs/RIG_SETUP.md`.
+- [x] **Global block (cmd `0x0B`) mapped by static analysis:** it's the nibble-decoded
+      DIN cmd=`0E` record at `0x02C780` (4/249 byte diffs, runtime counters). Sysex ID
+      (=122 anchor) at `0x06`, **MIDI channel at `0x69`** (0-indexed; this device ch 15).
+      Layout table added to `USB_DIRECT_MAC.md`.
+- [x] **MIDI channel editable in the editor:** `decode/apply_global_config()` +
+      `/api/global_config` + Settings → *Global Device Settings* card (write-on-change,
+      session-confirm, same cmd=`0E` record write as the ties). Connect now overlays the
+      live MIDI channel into the write-base so a ties write can't revert a front-panel
+      channel change. 8 new protocol tests (23 green).
+- [ ] **Probe pending (needs hardware):** run `scripts/probe_global.py` and confirm `0x69`
+      moves with the front-panel MIDI-channel setting; then optionally map the unprobed
+      neighbours (`0x6A–0x6F`: Sync ID / Net End / Allow MIDI CMDS / MIDI THRU;
+      `0x71–0x80`: per-channel gain CC#s) and promote any of them to the card.
+- [x] **`docs/RIG_SETUP.md`:** worked recipe — guitar in (front jack), 14 pedal loops on
+      channels 2–15 (defined loops 2–15 → **CC#72–85**), output on Send 16, one
+      Loop/Switcher preset using all 16 Group-1 slots.
+
 ---
 
 ## Reference state (where we left off)

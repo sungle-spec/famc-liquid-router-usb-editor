@@ -100,11 +100,31 @@ frame : F0 00 00 <MODEL> <DIR> .. <CMD> .. F7      (raw bytes; NOT MIDI — data
 |---|---|---|
 | `0x05` | the **256 presets** | 250-byte v6 records (`scripts/lr_v6.py`) |
 | `0x08` | the **30 loop definitions** | 60-byte **raw-ASCII** records (not nibble): name `0x00:0x0E`, nick `0x0E:0x16`, **spill** `0x16` (0/1, probe-confirmed), send-ch `0x17`, return-ch `0x18` (0-indexed), assigned-flag `0x19` |
-| `0x0B` | **global block** (ties + names) | 751 bytes; the 4 unbuffered-wiring ties pack into byte `0x70` — **hi nibble = DIN tie byte-B, lo nibble = byte-C** (same bit decode) |
+| `0x0B` | **global block** (ties + device settings + names) | 751 bytes; the 4 unbuffered-wiring ties pack into byte `0x70` — **hi nibble = DIN tie byte-B, lo nibble = byte-C** (same bit decode) |
 
 Both are read **live** at connect (`usb_pull_aux` → `decode_usb_loopdefs` / `decode_usb_ties`)
 and overlaid onto the DIN write-base, so the loop-def and tie panels reflect the device, not
 the capture-time reference. Verified by full write→live-read→restore round-trip on loop #30.
+
+**Global block layout (cmd `0x0B`), mapped 2026-06-12 by static analysis.** The block's bytes
+are the nibble-decoded payload of the DIN cmd=`0E` global record at file offset `0x02C780`
+(verified: 4/249 byte diffs, all runtime counters) — so decoded offset `X` ↔ DIN (hi,lo)
+nibble pair at `0x02C780 + 0x0B + 2X`, the same mapping the ties use (`0x70` →
+`0x02C86B/6C`). Known offsets, anchored against the official manual's Global Menu:
+
+| Decoded offset | Meaning | This device |
+|---|---|---|
+| `0x06` | **Sysex ID** (factory default 122) | `0x7A` = 122 ✓ anchor |
+| `0x69` | **MIDI channel**, stored 0-indexed | `0x0E` → channel 15 |
+| `0x6A–0x6F` | Sync ID / Net End / Allow MIDI CMDS / MIDI THRU candidates (`0x6D`=0 matches THRU NO) | `01 01 01 00 0A 01` — unprobed |
+| `0x70` | wiring ties (above) | `0x24` |
+| `0x71–0x80` | per-channel gain CC# candidates (bit7 = enabled, CC 1–16 default) | `0x81…0x90` — unprobed |
+| `0xF9+` / `0x1F4+` | Return / Send channel names | "In - 01"… / "Out - 01"… |
+
+The MIDI channel is editable in the editor (Settings → Global Device Settings) via the same
+cmd=`0E` record write the ties use. `scripts/probe_global.py` confirms offsets against
+hardware (pull `0x0B`, change one Global-menu setting on the front panel, pull again, diff)
+— run it before promoting any of the *unprobed* candidates to a write UI.
 
 (`CA`/`0D`/`0F` returned nothing alone here — they may need the full editor sequence.)
 

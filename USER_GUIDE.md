@@ -27,6 +27,7 @@ single USB-B cable on Apple Silicon macOS, no MIDI interface and no DIN cabling.
 - [9. Backup, restore, reset, safety](#9-backup-restore-reset-safety)
 - [10. Troubleshooting](#10-troubleshooting)
 - [Appendix: What the original FAMC manual skips over](#appendix-what-the-original-famc-manual-skips-over)
+- [Appendix: MIDI Implementation](#appendix-midi-implementation)
 
 ---
 
@@ -498,6 +499,14 @@ The Settings panel contains a handful of global (not-per-preset) controls:
   - *IN1↔OUT2 Tie* — bypasses the router, connecting Return 1 direct to Send 2 (useful for
     impedance-sensitive pedals like some wahs).
   - *IN2↔OUT3 Tie* — similar, Return 2 direct to Send 3.
+- **Global Device Settings.** Device-wide MIDI settings, also write-on-change:
+  - *MIDI Channel* (1–16) — the channel the router listens on for all DIN MIDI control
+    (preset PC#s, loop on/off CCs, amp/gain/trim CCs — see the
+    [MIDI Implementation appendix](#appendix-midi-implementation)). External controllers
+    must transmit on this channel. Same as the front panel's MAIN MENU → Global →
+    MIDI channel.
+  - *Sysex ID* — shown read-only (factory default 122); changing it could orphan
+    external editors, so it stays front-panel-only.
 - **Global Names** — names for the 16 Return channels, 16 Send channels, and 256 preset
   slots. Cosmetic labels used around the editor.
 - **USB Direct Connection** — Connect / re-read the device, and the current USB status.
@@ -604,3 +613,31 @@ USB-specific notes for this editor:
 
 The reverse-engineering story — how the USB protocol, the v6 preset format and the write
 encoders were cracked — is in **[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
+
+---
+
+## Appendix: MIDI Implementation
+
+The router is fully controllable over its 5-pin **DIN MIDI IN** (independent of this
+editor's USB link — both work at once). All commands must arrive on the router's global
+**MIDI channel** (Settings → Global Device Settings, or front panel MAIN MENU → Global),
+and the front-panel Global setting **Allow MIDI CMDS** must be YES (factory default).
+From the official manual's MIDI Implementation chart (pp. 49–52):
+
+| Feature | MIDI command | Data | Notes |
+|---|---|---|---|
+| Bank select | CC#0 | 0, 1 | bank 0 = presets 1–128, bank 1 = 129–256 |
+| Preset change | PC# | 0–127 | recalls preset within current bank |
+| Gain expression | CC#1–16 | 0–127 | assignable per preset (Gain MIDI CC#) |
+| Amp switch ON / OFF | CC#17 / CC#18 | 1–4 | data byte = switch number |
+| Amp switch toggle / momentary | CC#19 / CC#20 | 1–4 | data byte = switch number |
+| Trim expression | CC#21–36 | 0–127 | assignable per preset (Trim MIDI CC#) |
+| Group 1 slot 1–16 on/off | CC#37–52 | 0 / 127 | by slot position in the active preset |
+| Group 2 slot 1–16 on/off | CC#53–68 | 0 / 127 | by slot position in the active preset |
+| Defined loop 1–30 on/off | CC#71–100 | 0 / 127 | by loop definition number (CC = 70 + loop#) |
+| Channel 7–14 volume | CC#107–114 | 0–127 | fixed expression mapping (CC = 100 + chan) |
+
+So every loop in a preset can be switched remotely with no configuration: e.g. defined
+Loop #05 toggles with CC#75 (127 = on, 0 = off). A complete worked rig — guitar in,
+fourteen pedal loops on channels 2–15, output on Send 16, all MIDI-switchable — is in
+**[docs/RIG_SETUP.md](docs/RIG_SETUP.md)**.

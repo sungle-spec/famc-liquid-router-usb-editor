@@ -24,6 +24,7 @@ project reverse-engineered the device's USB protocol and rebuilt the editor arou
 | Read editor (connect, pull, render presets) | ✅ working |
 | v6 fields: name, nick, mode, routing, trims, gains, amps, loop-groups | ✅ all decoded |
 | **Write path — save presets over USB** | ✅ working ([Send to LR]) |
+| Global device settings (MIDI channel) | ✅ editable (offset confirmation probe: `scripts/probe_global.py`) |
 
 **Read *and* write over one USB cable.** Edits to a preset's name, routing, mode, trims,
 gains, amp switches and **loop sequences** are sent back to the device (it ACKs each write),
@@ -40,7 +41,8 @@ the USB serial link after the handshake.
 2. **The protocol.** The device speaks a raw framed-serial protocol at **230400 baud**
    (not the 31250 MIDI rate). A handshake puts it into Editor Mode; get-commands stream
    all 256 presets back as fixed 250-byte records, the 30 loop definitions (cmd `0x08`,
-   60-byte records), and a global block carrying the wiring ties (cmd `0x0B`).
+   60-byte records), and a global block carrying the wiring ties and device settings —
+   MIDI channel, Sysex ID (cmd `0x0B`).
 3. **The editor.** `app.py` is a Flask app: connect → handshake → pull dump → decode →
    render → edit → **send back** (the device ACKs `f0 09 f7`). The write base is a real
    DIN dump of this device (`scripts/ARTIFACTS/lr_din_phase1.syx`) with live preset state
@@ -86,6 +88,14 @@ to save JSON, ⌘/Ctrl+Enter to Send). **Reset Preset** stages the current prese
 defaults for review before you Send. In the **Loops** panel a **Live ⇄ Capture-time** toggle flips
 the loop-definition and wiring-tie display between the live device read and the bundled reference.
 
+**Global device settings:** the Settings panel's *Global Device Settings* card edits the router's
+**MIDI channel** (1–16) — the channel it listens on for all DIN MIDI control (preset PC#s, loop
+on/off CC#71–100, amp/gain/trim CCs). Like the wiring ties, it writes to the device the moment you
+change it. The full MIDI command chart is in the
+[User Guide's MIDI Implementation appendix](USER_GUIDE.md#appendix-midi-implementation), and a
+complete worked rig (guitar in, 14 MIDI-switchable pedal loops, one output) is in
+**[docs/RIG_SETUP.md](docs/RIG_SETUP.md)**.
+
 ### EEPROM setup helper
 
 Instead of the raw snippet above, a guided, idempotent wizard does the PID change with
@@ -121,6 +131,7 @@ round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
 | `app.py` | the USB Direct editor (Flask, port 5005, self-contained) |
 | `USER_GUIDE.md` | **comprehensive user manual** — concepts, setup, UI tour, worked examples, troubleshooting |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
+| `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip unit tests (`pytest`) |
 | `packaging/` | PyInstaller spec for a standalone app |

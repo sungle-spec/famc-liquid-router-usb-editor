@@ -97,6 +97,35 @@ def test_v6_default_presets_decode():
         assert p['amps'] == [0, 0, 0, 0]
 
 
+# ── global device settings (MIDI channel) in the cmd=0x0E global record ─────────
+def test_global_config_decodes_reference():
+    raw = open(DIN_PHASE1, 'rb').read()
+    cfg = app.decode_global_config(raw)
+    assert cfg == {'midi_channel': 15, 'sysex_id': 122}   # this device, factory ID
+
+def test_global_config_matches_live_block():
+    # The live cmd-0x0B block must agree with the nibble-decoded DIN record.
+    din = app.decode_global_config(open(DIN_PHASE1, 'rb').read())
+    gb = open(os.path.join(ART, 'usb_cmd_0b.bin'), 'rb').read()
+    assert app.decode_usb_global_config(gb) == din
+
+@pytest.mark.parametrize('ch', [1, 8, 16])
+def test_global_config_apply_is_surgical(ch):
+    raw = open(DIN_PHASE1, 'rb').read()
+    nr = bytearray(raw)
+    app.apply_global_config(nr, {'midi_channel': ch})
+    assert app.decode_global_config(bytes(nr))['midi_channel'] == ch
+    pair = app._global_din_off(app.GLOBAL_MIDI_CHANNEL_OFF)
+    diff = [i for i in range(len(raw)) if raw[i] != nr[i]]
+    assert all(i in (pair, pair + 1) for i in diff), f'changes leaked: {diff}'
+
+@pytest.mark.parametrize('ch', [0, 17, -1])
+def test_global_config_rejects_bad_channel(ch):
+    with pytest.raises(ValueError):
+        app.apply_global_config(bytearray(open(DIN_PHASE1, 'rb').read()),
+                                {'midi_channel': ch})
+
+
 # ── helpers ────────────────────────────────────────────────────────────────────
 def _din_preset_packets():
     """Parse the DIN reference into the per-preset 0x0A packets via load_bytes."""

@@ -181,6 +181,41 @@ def apply_global_ties(data_bytearray, ties):
     data_bytearray[TIES_BYTE_B] = b1 & 0xFF
     data_bytearray[TIES_BYTE_C] = b2 & 0xFF
 
+# Global device settings (MIDI) — live in the SAME cmd=0x0E global record as the
+# ties. Offsets below are in the DECODED global block (= the cmd-0x0B live read;
+# the DIN record's payload nibble-decodes to the same bytes). A decoded offset X
+# maps to the DIN (hi,lo) nibble pair at TIES_RECORD_START + 0x0B + 2*X — the
+# ties already use this mapping (0x70 → 0x02C86B/0x02C86C).
+# Static analysis 2026-06-11 against the official manual's Global Menu: 0x06
+# matches the Sysex ID factory default (122); 0x69 matches the manual's MIDI
+# channel example (0x0E → channel 15, stored 0-indexed). Run
+# scripts/probe_global.py against the hardware to confirm before adding fields.
+GLOBAL_SYSEX_ID_OFF     = 0x06   # display-only
+GLOBAL_MIDI_CHANNEL_OFF = 0x69   # stored 0-indexed (0x00..0x0F → channel 1..16)
+
+def _global_din_off(decoded_off):
+    """DIN offset of the (hi,lo) nibble pair for a decoded global-block offset."""
+    return TIES_RECORD_START + 0x0B + 2*decoded_off
+
+def decode_global_config(data):
+    """Decode global device settings from the DIN reference bytes."""
+    need = _global_din_off(max(GLOBAL_SYSEX_ID_OFF, GLOBAL_MIDI_CHANNEL_OFF)) + 1
+    if len(data) <= need: return None
+    return {
+        'midi_channel': decode_hilo_byte(data, _global_din_off(GLOBAL_MIDI_CHANNEL_OFF)) + 1,
+        'sysex_id':     decode_hilo_byte(data, _global_din_off(GLOBAL_SYSEX_ID_OFF)),
+    }
+
+def apply_global_config(data_bytearray, cfg):
+    """Mutate data_bytearray in place. Only fields present in cfg are written;
+    Sysex ID is deliberately not writable (changing it can orphan the editor)."""
+    if 'midi_channel' in cfg:
+        ch = int(cfg['midi_channel'])
+        if not 1 <= ch <= 16:
+            raise ValueError('MIDI channel must be 1-16')
+        off = _global_din_off(GLOBAL_MIDI_CHANNEL_OFF)
+        data_bytearray[off:off+2] = encode_hilo_byte(ch - 1)
+
 def decode_hilo_string(raw, off, n_chars):
     out = bytearray()
     for i in range(n_chars):
@@ -432,6 +467,7 @@ loopdefs  = []          # list of 30 loop-def dicts (from decode_loopdef)
 # Loop-def / tie source toggle (set at connect; see usb_load / apply_aux_source).
 _din_pristine = b''     # dump_raw BEFORE the live aux overlay (= capture-time reference)
 _live_aux     = None    # (live_loopdefs, live_ties) decoded from cmd 0x08/0x0B, or None
+_live_global_cfg = None # live global device settings (MIDI channel etc.) from cmd 0x0B, or None
 aux_source    = 'live'  # 'live' | 'reference' — which one is currently overlaid
 log_msgs  = []
 PRESET_NAMES = [f'Preset {i+1}' for i in range(256)]
@@ -656,6 +692,16 @@ def decode_usb_ties(raw):
         'in2_out3':   (b1 & 0x03) == 0x01,
     }
 
+def decode_usb_global_config(raw):
+    """Decode global device settings from the cmd-0x0B block. The block's bytes
+    ARE the decoded global record, so the GLOBAL_*_OFF offsets apply directly."""
+    if len(raw) <= GLOBAL_MIDI_CHANNEL_OFF:
+        return None
+    return {
+        'midi_channel': raw[GLOBAL_MIDI_CHANNEL_OFF] + 1,   # stored 0-indexed
+        'sysex_id':     raw[GLOBAL_SYSEX_ID_OFF],
+    }
+
 def _v6_records(dump):
     i = 0
     while i < len(dump) and dump[i] == 0xF0:          # skip the F0..F7 header msgs
@@ -733,12 +779,14 @@ def usb_load():
     #    overlay the live ones (default). The Loops-panel toggle flips between them
     #    via apply_aux_source() without re-pulling from USB. Non-fatal: if the aux
     #    read fails we keep the DIN reference and force 'reference' source.
-    global _din_pristine, _live_aux, aux_source
+    global _din_pristine, _live_aux, _live_global_cfg, aux_source
     _din_pristine = bytes(dump_raw)
     _live_aux = None
+    _live_global_cfg = None
     try:
         ld_raw, gb_raw = usb_pull_aux()
         _live_aux = (decode_usb_loopdefs(ld_raw), decode_usb_ties(gb_raw))
+        _live_global_cfg = decode_usb_global_config(gb_raw)
         apply_aux_source('live')
         live_ties = _live_aux[1]
         log('success', f'USB Direct: {len(_live_aux[0])} live loop-defs + ties '
@@ -765,6 +813,11 @@ def apply_aux_source(source):
         nr = bytearray(nr)
         if live_ties:
             apply_global_ties(nr, live_ties)
+        # Keep the global record's MIDI channel in sync with the live device —
+        # without this, a ties/global write would silently revert a channel the
+        # user changed on the front panel back to the capture-time value.
+        if _live_global_cfg:
+            apply_global_config(nr, {'midi_channel': _live_global_cfg['midi_channel']})
         dump_raw = bytes(nr)
         aux_source = 'live'
     else:
@@ -1004,6 +1057,37 @@ def api_global_ties():
             _live_aux = (_live_aux[0], decode_global_ties(dump_raw))
     return jsonify({'ok':ok, 'bytes':len(pkt),
                     'ties': decode_global_ties(dump_raw) if ok else None})
+
+@app.route('/api/global_config', methods=['GET','POST'])
+@require_local_csrf
+def api_global_config():
+    """GET returns global device settings (MIDI channel, Sysex ID). POST applies
+    new values + transmits the containing cmd=0x0E record (512 bytes) — the same
+    record and write path as the wiring ties."""
+    global dump_raw, _live_global_cfg
+    if request.method == 'GET':
+        return jsonify({'config': decode_global_config(dump_raw) if dump_raw else None,
+                        'loaded': bool(dump_raw)})
+    # POST
+    if not dump_raw:
+        return jsonify({'ok':False, 'error':'Connect to the Router first.'})
+    if not usb_find_port():
+        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    cfg = (request.json or {}).get('config') or {}
+    new_raw = bytearray(dump_raw)
+    try:
+        apply_global_config(new_raw, cfg)
+    except (ValueError, TypeError) as e:
+        return jsonify({'ok':False, 'error':str(e)})
+    pkt = bytes(new_raw[TIES_RECORD_START : TIES_RECORD_START + TIES_RECORD_LEN])
+    ok = tx(pkt)
+    if ok:
+        dump_raw = bytes(new_raw)
+        # Keep the live snapshot current (device now holds these settings).
+        if _live_global_cfg is not None:
+            _live_global_cfg = decode_global_config(dump_raw) or _live_global_cfg
+    return jsonify({'ok':ok, 'bytes':len(pkt),
+                    'config': decode_global_config(dump_raw) if ok else None})
 
 @app.route('/api/write_loopdef', methods=['POST'])
 @require_local_csrf
@@ -1820,6 +1904,25 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
         </select></div>
       <div id="tie-status" style="font-size:10px;color:#666;margin-top:6px"></div>
     </div>
+
+    <!-- Global Device Settings (MIDI) — editable + transmits on change -->
+    <div class="card">
+      <div class="ct">Global Device Settings <span class="live-pill">⚡ LIVE</span></div>
+      <p style="color:#888;font-size:10px;margin-bottom:8px">
+        Device-wide MIDI settings (manual: MAIN MENU → Global).
+        <b style="color:#fed7aa">These write to the device the moment you change a
+        value</b> — same single cmd=0x0E global record as the wiring ties.
+      </p>
+      <div class="wire-row"><div class="wire-lbl">MIDI Channel</div>
+        <select id="gcfg-midi_channel" onchange="saveGlobalCfg()"></select></div>
+      <div class="wire-row"><div class="wire-lbl">Sysex ID</div>
+        <span id="gcfg-sysex_id" style="color:#9a9a9a;font-size:11px">—</span></div>
+      <p style="color:#666;font-size:10px;margin-top:6px">
+        The router only obeys MIDI commands (preset PC#s, loop on/off CC#71–100,
+        amp/gain/trim CCs) sent on this channel. Sysex ID is read-only here.
+      </p>
+      <div id="gcfg-status" style="font-size:10px;color:#666;margin-top:6px"></div>
+    </div>
   </div>
 
   <!-- Group 1 + Group 2 Loop Sequences — 16 slots each -->
@@ -2168,8 +2271,9 @@ async function init() {
     if(l.loopdefs && l.loopdefs.length) loopdefs = l.loopdefs;
   } catch(e) {}
 
-  // Populate global tie dropdowns from any loaded dump
+  // Populate global tie + device-setting dropdowns from any loaded dump
   await loadTies();
+  await loadGlobalCfg();
 
   buildTabs();
   buildNameInputs();
@@ -2400,6 +2504,7 @@ async function connectUSB(){
       renderLoopDefsPanel();
     }catch(e){}
     await loadTies();
+    await loadGlobalCfg();
     await refreshAuxSourceUI();
     await loadPreset();
     if(typeof msg==='function') msg('✓ Read '+(r.loaded||0)+' presets over USB','#44cc44',3000);
@@ -2681,6 +2786,63 @@ async function saveTies(){
     showBanner(`✓ Global ties updated (${r.bytes} B)`, '#44cc44', 2500);
   } else {
     _tieRestore(_tiesPrev);              // write failed — put the dropdown back
+    if(st){ st.textContent = `✗ ${r.error||'failed'}`; st.style.color='#cc4444'; }
+  }
+  refreshLog();
+}
+
+// ── Global device settings (write to the device immediately, no Send) ──────────
+let _gcfgConfirmed = false;                 // confirm only once per session
+let _gcfgPrev = null;                       // last-known-good MIDI channel (restore on cancel/fail)
+
+function _gcfgInitOptions(){
+  const sel = document.getElementById('gcfg-midi_channel');
+  if(!sel || sel.options.length) return;
+  for(let ch=1; ch<=16; ch++){
+    const o = document.createElement('option');
+    o.value = String(ch); o.textContent = `Channel ${ch}`;
+    sel.appendChild(o);
+  }
+}
+
+async function loadGlobalCfg(){
+  try{
+    _gcfgInitOptions();
+    const r = await fetch('/api/global_config').then(r=>r.json());
+    const st = document.getElementById('gcfg-status');
+    if(!r.loaded || !r.config){
+      if(st) st.textContent = 'No dump loaded.';
+      return;
+    }
+    document.getElementById('gcfg-midi_channel').value = String(r.config.midi_channel);
+    document.getElementById('gcfg-sysex_id').textContent = String(r.config.sysex_id);
+    _gcfgPrev = String(r.config.midi_channel);
+    if(st) st.textContent = '';
+  }catch(e){}
+}
+
+async function saveGlobalCfg(){
+  const sel = document.getElementById('gcfg-midi_channel');
+  if(!midiOK){ uiToast('Connect to the Router first.','err'); if(_gcfgPrev) sel.value=_gcfgPrev; return; }
+  // Writes to hardware immediately — confirm the first change each session.
+  if(!_gcfgConfirmed){
+    const ok = await uiConfirm('Global device settings write to the device immediately (there '
+      + 'is no Send step). External MIDI controllers must match the new channel. Apply now?',
+      {title:'Live change', okText:'Apply to device'});
+    if(!ok){ if(_gcfgPrev) sel.value=_gcfgPrev; return; }
+    _gcfgConfirmed = true;
+  }
+  const cur = sel.value;
+  const r = await fetch('/api/global_config',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({config:{midi_channel: parseInt(cur,10)}})}).then(r=>r.json());
+  const st = document.getElementById('gcfg-status');
+  if(r.ok){
+    _gcfgPrev = cur;                     // new known-good baseline
+    if(st){ st.textContent = `✓ MIDI channel written to device (${r.bytes} B)`; st.style.color='#44cc44'; }
+    showBanner(`✓ Global MIDI channel set to ${cur} (${r.bytes} B)`, '#44cc44', 2500);
+  } else {
+    if(_gcfgPrev) sel.value = _gcfgPrev; // write failed — put the dropdown back
     if(st){ st.textContent = `✗ ${r.error||'failed'}`; st.style.color='#cc4444'; }
   }
   refreshLog();
@@ -3009,6 +3171,7 @@ async function setAuxSource(src){
   syncAuxSourceUI(r.source, r.live_available);
   renderLoopDefsPanel();
   await loadTies();
+  await loadGlobalCfg();
   msg(r.source==='live'?'Showing LIVE device values':'Showing capture-time reference','#44cc44',2500);
 }
 
@@ -3162,6 +3325,7 @@ async function onSYXFile(input){
       renderLoopDefsPanel();
     }catch(e){}
     await loadTies();
+    await loadGlobalCfg();
     await loadPreset();
   }else{
     const err='✗ Failed: '+(r.error||'unknown');
