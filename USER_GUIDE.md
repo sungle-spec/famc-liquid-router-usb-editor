@@ -4,6 +4,8 @@ Everything you need to actually use the editor. Starts from zero — no sysex or
 knowledge assumed. This is the **USB-direct** editor: it talks to the Router over a
 single USB-B cable on Apple Silicon macOS, no MIDI interface and no DIN cabling.
 
+![The editor: toolbar, LCD, preset rail and Settings panel](docs/img/overview.png)
+
 - [1. Concepts — what the Liquid Router actually is](#1-concepts)
   - [Sends and Returns](#sends-and-returns)
   - [Loops — the most confusing term](#loops--the-most-confusing-term)
@@ -17,17 +19,21 @@ single USB-B cable on Apple Silicon macOS, no MIDI interface and no DIN cabling.
   - [Example B: Delay with tails (Spill)](#example-b-delay-with-tails-spill)
   - [Example C: Stereo rig, two amps](#example-c-stereo-rig-two-amps)
   - [Example D: Two presets, different effect order](#example-d-two-presets-different-effect-order)
-- [5. Worked examples (Mix/Route mode)](#5-worked-examples-mixroute-mode)
+- [5. The big one: a 14-pedal, MIDI-switchable rig](#5-the-big-one-a-14-pedal-midi-switchable-rig)
+- [6. Worked examples (Mix/Route mode)](#6-worked-examples-mixroute-mode)
   - [Example E: Parallel split to two amps](#example-e-parallel-split-to-two-amps)
   - [Example F: MIDI-controlled expression pedal volume](#example-f-midi-controlled-expression-pedal-volume)
-- [6. Amp switching, trim, gain](#6-amp-switching-trim-gain)
-- [7. Loop definitions (Define Loops panel)](#7-loop-definitions-define-loops-panel)
-  - [Live vs Capture-time source](#live-vs-capture-time-source)
-- [8. Global settings](#8-global-settings)
-- [9. Backup, restore, reset, safety](#9-backup-restore-reset-safety)
-- [10. Troubleshooting](#10-troubleshooting)
+- [7. Amp switching, trim, gain](#7-amp-switching-trim-gain)
+- [8. Loop definitions (Define Loops panel)](#8-loop-definitions-define-loops-panel)
+- [9. Global settings](#9-global-settings)
+- [10. Backup, restore, reset, safety](#10-backup-restore-reset-safety)
+- [11. Troubleshooting](#11-troubleshooting)
 - [Appendix: What the original FAMC manual skips over](#appendix-what-the-original-famc-manual-skips-over)
 - [Appendix: MIDI Implementation](#appendix-midi-implementation)
+
+> All screenshots in this guide are generated straight from the editor with
+> `python scripts/gen_screenshots.py` — if the UI changes, re-run it and the
+> pictures stay honest.
 
 ---
 
@@ -73,7 +79,7 @@ Router Send 5  →  Fuzz Pedal IN
 Router Send 5  →                Fuzz Pedal OUT  →  Router Return 5
 ```
 The router's firmware enforces that pedal loops use matching Send/Return channels (see
-[Loop definitions](#7-loop-definitions-define-loops-panel)). If you change the Send channel
+[Loop definitions](#8-loop-definitions-define-loops-panel)). If you change the Send channel
 in a loop definition, the Return changes to match.
 
 A few exceptions:
@@ -130,8 +136,9 @@ When a preset loads, each slot has an **initial state**:
 - **Init ON** — loop is active on preset load (bright green button on the device)
 - **Init OFF** — loop is bypassed on preset load (dim green button on the device)
 
-During the song, you toggle loops on/off with the device's front-panel buttons. Switching
-presets resets all loops to their init state.
+During the song, you toggle loops on/off with the device's front-panel buttons (or MIDI —
+see the [MIDI appendix](#appendix-midi-implementation)). Switching presets resets all loops
+to their init state.
 
 **Spill** is a property of the *loop definition* (not the slot). If Spill = YES for a loop,
 when you bypass that loop its *output keeps flowing* even though no new signal is going in.
@@ -229,46 +236,12 @@ Per-OS first-run notes:
 
 ## 3. Editor UI tour
 
-### The LCD preset display (top)
-A two-line green LCD showing the selected preset's number, full name and nick name — styled
-like the device's own screen. The number updates as you pick presets; the names update as you
-type into the Preset Identity card. A connection LED and status sit to the right, with the
-current Mode.
+### The toolbar (top row of glossy buttons)
 
-### Preset rail (left, vertical)
-A scrolling vertical list of all 256 presets down the left side, with a sticky **PRESETS
-(256)** header and a **filter box** — type a number, full name or nick to narrow the list
-(Enter on a number jumps straight to it; Esc clears). Click any row to load that preset into
-every panel. The active preset is highlighted green and the list auto-scrolls to keep it in
-view. A **yellow ● dot** on a row means that preset has edits that differ from the device —
-the dot appears only on a real change and clears when you Revert, Send, or edit back to the
-original value.
+![Toolbar](docs/img/toolbar.png)
 
-### Keyboard shortcuts
-- **↑ / ↓** (or `[` / `]`) — previous / next preset
-- **/** — focus the preset filter box
-- **⌘/Ctrl + S** — save editor state to JSON
-- **⌘/Ctrl + Enter** — Send the current preset (with a confirm)
+Left to right:
 
-Shortcuts are ignored while you're typing in a field.
-
-### Sidebar (icons, far left)
-Switches between panels:
-- **Device** — skeumorphic render of the LR A-16's front panel with live button-state
-  mirroring. The 16 buttons light up using the device's colour scheme (bright/dim green for
-  Group 1 loops, bright/dim red for Group 2, yellow for slots in both groups, orange for
-  Mix/Route active-both, dim red / pulsing amber for the two mute modes). A colour-key legend
-  below the chassis explains every state. Useful for seeing what a preset will look like on
-  the real device before sending.
-- **Settings** — preset identity, mode, amp overrides, wiring ties, loop group 1/2 sequences,
-  USB connection, backup/restore, names.
-- **Trim** — 16-channel vertical fader bank for Return trim (ch 3–16 active).
-- **Gain** — 8-channel vertical fader bank for Send gain (ch 7–14).
-- **Routes** — drag-and-drop patch bay (used in Mix/Route presets).
-- **Loops** — 30-row table of loop definitions, with the Live ⇄ Capture-time source toggle.
-- **Log** — activity and errors (bottom).
-
-### Toolbar (top row of glossy buttons)
 - **📂 Open / 💾 Save** — load/save the editor's in-memory state as a JSON file (a snapshot of
   your edits, not a device dump).
 - **✕ Clear Settings** — clear the current preset's routing connections.
@@ -281,8 +254,88 @@ Switches between panels:
 - **⬆ Send to LR** — write the current preset (name / mode / loops / routing / trims / gains /
   amps) to the device. Surgical: only the fields you changed are sent.
 - **🔄 Sync All** — rewrite *every* record on the device from the connected reference
-  (destructive — see [Section 9](#9-backup-restore-reset-safety)).
+  (destructive — see [Section 10](#10-backup-restore-reset-safety)).
 - **🔌 Connect** — connect/re-read the device over USB.
+
+Colour language: **green buttons talk to the device constructively** (Connect, Send),
+**red buttons destroy or overwrite something** (Clear, Reset, Sync All) — pause before
+clicking red.
+
+### The LCD preset display
+
+![LCD display strip](docs/img/lcd.png)
+
+A two-line green LCD showing the selected preset's number, full name and nick name — styled
+like the device's own screen. To its right: the **connection LED and status** (red "NOT
+CONNECTED" / green "CONNECTED" — this is server-truth, never a guess), how many presets are
+loaded and from which source (`live` device or `reference`), and the current preset's Mode.
+
+### Preset rail (left, vertical)
+
+<img src="docs/img/preset-rail.png" width="360" align="right">
+
+A scrolling list of all 256 presets with a sticky **PRESETS (256)** header and a **filter
+box**. Click any row to load that preset into every panel. The active preset is highlighted
+green and the list auto-scrolls to keep it in view.
+
+- **Filter** — type a number, full name or nick to narrow the list. Enter on a number jumps
+  straight to that preset; Esc clears the filter:
+
+  <img src="docs/img/preset-rail-filter.png" width="360">
+
+- **Yellow ● dot** — that preset has edits that differ from the device. The dot appears only
+  on a real change and clears when you Revert, Send, or edit back to the original value.
+
+<br clear="right">
+
+### Keyboard shortcuts
+
+- **↑ / ↓** (or `[` / `]`) — previous / next preset
+- **/** — focus the preset filter box
+- **⌘/Ctrl + S** — save editor state to JSON
+- **⌘/Ctrl + Enter** — Send the current preset (with a confirm)
+
+Shortcuts are ignored while you're typing in a field.
+
+### Sidebar (icons, far left)
+
+Switches between panels:
+
+- **Device** — skeumorphic render of the LR A-16's front panel with live button-state
+  mirroring, plus a colour-key legend explaining every state. Useful for seeing what a preset
+  will look like on the real device before sending. (Pictured in
+  [Example A](#example-a-simple-3-pedal-guitar-chain).)
+- **Settings** — preset identity, mode, amp overrides, wiring ties, global device settings,
+  loop group 1/2 sequences, USB connection, backup/restore, names.
+- **Trim** — 16-channel vertical fader bank for Return trim (ch 3–16 active).
+- **Gain** — 8-channel vertical fader bank for Send gain (ch 7–14).
+- **Routes** — drag-and-drop patch bay (used in Mix/Route presets).
+- **Loops** — 30-row table of loop definitions, with the Live ⇄ Capture-time source toggle.
+- **Log** — timestamped activity and errors.
+
+### The Settings panel cards
+
+**Preset Identity** — the preset's number, 14-character full name and 8-character nick
+(what the device's little per-button LCDs show):
+
+<img src="docs/img/card-identity.png" width="720">
+
+**Preset Mode + AMP Switch Overrides** — the mode dropdown and the four amp relay
+overrides (see [Section 7](#7-amp-switching-trim-gain)):
+
+<img src="docs/img/card-mode-amps.png" width="720">
+
+The Wiring Ties and Global Device Settings cards are global (not per-preset) — see
+[Section 9](#9-global-settings). The Group 1/2 Loop Sequence tables are how you build
+chains — the worked examples below use them constantly.
+
+### The Log panel
+
+![Log panel](docs/img/log-panel.png)
+
+Every action the editor takes — loads, sends, ACKs from the device, errors — with
+timestamps. If something behaves oddly, look here first; it's the same story the server
+sees.
 
 ---
 
@@ -296,11 +349,14 @@ These walk through real setups. All assume you've clicked **Connect** and are re
 
 **Physical wiring:**
 - Guitar cable plugs into the router **front-panel** jack (this is Return 1's front input).
-- Fuzz Send 5 → Fuzz IN. Fuzz OUT → Return 5. (Uses loop channel 5.)
-- Delay Send 7 → Delay IN. Delay OUT → Return 7. (Uses loop channel 7.)
+- Fuzz: Send 5 → Fuzz IN. Fuzz OUT → Return 5. (Uses loop channel 5.)
+- Delay: Send 7 → Delay IN. Delay OUT → Return 7. (Uses loop channel 7.)
 - Router Send 15 → Amp input. (Amp is Send-only, no return needed. Uses channel 15.)
 
-**Define the loops (Loops panel — only needs doing once per rig, not per preset):**
+**Step 1 — define the loops** (Loops panel — only needs doing once per rig, not per preset).
+Click **⟲ Define Loops** in the toolbar and fill in a row per device:
+
+![Loop definitions for Example A](docs/img/loops-example-a.png)
 
 | # | Full Name | Channel | Spill |
 |---|---|---|---|
@@ -310,9 +366,13 @@ These walk through real setups. All assume you've clicked **Connect** and are re
 | 15 | Amp 1 | 15 | NO |
 
 Each row's **Channel** is the Send-N / Return-N pair used by that external device. Click the
-**SEND** button on each row you edit.
+**SEND** button on each row you edit — loop definitions write to the device immediately,
+independent of the preset's Send to LR.
 
-**Build the preset (Settings → Group 1 Loop Sequence):**
+**Step 2 — build the preset** (Settings → Group 1 Loop Sequence). Pick each slot's loop
+from the dropdown and set its init state:
+
+<img src="docs/img/groups-example-a.png" width="720">
 
 | Slot | Loop Assignment | Init State |
 |---|---|---|
@@ -322,12 +382,20 @@ Each row's **Channel** is the Send-N / Return-N pair used by that external devic
 | 4 | 15 \| Amp 1 | ON |
 | 5–16 | DISABLE | — |
 
-Set **Mode** to `Loop / Switcher`. Give the preset a name like `CLEAN` in Preset Identity.
-Click **⬆ Send to LR**.
+Set **Mode** to `Loop / Switcher` and give the preset a name like `CLEAN` in Preset
+Identity.
+
+**Step 3 — preview and send.** Open the **Device** panel to see exactly what the preset
+will look like on the real hardware — bright green = active loop, dim green = bypassed:
+
+![Device panel preview of Example A](docs/img/device-example-a.png)
+
+Buttons 1 and 4 (GTR In, Amp 1) light bright; 2 and 3 (Fuzz, Delay) sit dim, ready to
+stomp. Happy? Click **⬆ Send to LR**.
 
 **Result:** On the device, pressing buttons 1–4 toggles each loop. Button 1 (GTR In) always
-loads dim — press it once to activate. The chain is Guitar → Fuzz (off by default) → Delay
-(off) → Amp, but all four buttons let you bring effects in and out live.
+loads dim — press it once to activate (the slot-1 quirk). The chain is Guitar → Fuzz (off by
+default) → Delay (off) → Amp, but all four buttons let you bring effects in and out live.
 
 ### Example B: Delay with tails (Spill)
 
@@ -335,6 +403,8 @@ loads dim — press it once to activate. The chain is Guitar → Fuzz (off by de
 ringing out instead of cutting dead.
 
 Only change: on the Loops panel, set **Loop 07 (Delay) Spill = YES** and hit its SEND button.
+(You can also flip Spill straight from the Group table's Spill column — it edits the same
+loop definition.)
 
 Now when you bypass the Delay slot during play:
 - Without Spill: instantly silent delay tail. Abrupt.
@@ -378,11 +448,12 @@ Slot 3: Amp R
 ```
 
 Mode = Loop / Switcher. Groups 1 and 2 run independently. Stereo chorus splits the signal
-into its two outputs; each group carries one side to its amp.
+into its two outputs; each group carries one side to its amp. On the Device panel, Group 2's
+loops show **red** instead of green — that's how the hardware distinguishes them too.
 
 > ⚠️ When a single Return feeds multiple Sends (GTR In → two groups), the analog signal is
 > attenuated. Compensate by raising the **Gain** on Sends 13 and 14 (ch 7–14 have gain pots).
-> See [Section 6](#6-amp-switching-trim-gain).
+> See [Section 7](#7-amp-switching-trim-gain).
 
 ### Example D: Two presets, different effect order
 
@@ -412,7 +483,70 @@ patch bay when you change presets.
 
 ---
 
-## 5. Worked examples (Mix/Route mode)
+## 5. The big one: a 14-pedal, MIDI-switchable rig
+
+This is the full-monty rig the router was built for: guitar in, **every channel used**,
+every pedal switchable from a MIDI foot controller. (The condensed reference version lives
+in [docs/RIG_SETUP.md](docs/RIG_SETUP.md).)
+
+**The plan:**
+- Guitar → front-panel CHAN 1 INPUT (= Return 1)
+- Channels 2–15 → fourteen individual pedals (Send k → pedal IN, pedal OUT → Return k)
+- Send 16 → the output (amp / next stage)
+- Every loop switchable by MIDI CC — no per-loop configuration needed, it's built into the
+  firmware.
+
+Hardware placement tips (from the official manual): channels **1, 2 and 7 are the Hi-Z
+inputs** — put your most impedance-sensitive pedal (fuzz, vintage wah) on channel 2 or 7.
+Trim exists on channels 3–16, gain on sends 7–14, and sends 7–14 are the balanced outputs.
+
+**Step 1 — define all 16 loops** (once per rig). Loop number = channel number keeps your
+head straight:
+
+![All 16 loop definitions for the 14-pedal rig](docs/img/rig14-loops.png)
+
+Loop 01 `GTR In` (ch 1, return-only), loops 02–15 one per pedal (Spill = YES on
+time-based effects — chorus, flanger, delay, reverb), loop 16 `Output` (ch 16, send-only).
+Click SEND on each row.
+
+**Step 2 — build the preset.** Mode = `Loop / Switcher`, and Group 1 uses **all 16
+slots** — signal flows top to bottom, so this *is* your pedalboard order:
+
+<img src="docs/img/rig14-group1.png" width="720">
+
+Slot 1 = GTR In (init ON), slots 2–15 = the pedals in chain order (init to taste — the
+screenshot shows an "everything bypassed" clean preset), slot 16 = Output (init ON).
+
+**Step 3 — check the Device panel.** Bright green for GTR In and Output, dim green for all
+fourteen bypassed pedals, exactly what the hardware will show:
+
+![Device panel for the 14-pedal rig](docs/img/rig14-device.png)
+
+Send the preset. Duplicate it (select another preset, build a different combination of init
+states) for each song section — a preset per sound, all sharing the same 16 loop
+definitions.
+
+**Step 4 — MIDI-switch everything.** Nothing to configure: the firmware maps **defined
+loop N to CC#(70+N)** (value 127 = ON, 0 = OFF) on the router's MIDI channel:
+
+| Loop | What | CC# |
+|---|---|---|
+| 01 | GTR In | CC#71 |
+| 02–15 | your pedals | **CC#72 … CC#85** |
+| 16 | Output | CC#86 |
+
+Program your foot controller's buttons to those CCs, make sure it transmits on the router's
+**MIDI channel** (Settings → [Global Device Settings](#9-global-settings) — or the front
+panel), and use PC# 0–127 to jump between presets. The complete command chart is in the
+[MIDI appendix](#appendix-midi-implementation).
+
+> The slot-1 quirk applies here too: after a preset change, GTR In loads bypassed. Send
+> CC#71 value 127 from the foot controller as part of your preset-change macro (most FAMC
+> LF+ and similar controllers can chain a PC + CC), or tap button 1 once.
+
+---
+
+## 6. Worked examples (Mix/Route mode)
 
 Use Mix/Route when you need routing that isn't a single chain. Groups and loop ordering are
 ignored — what you see in the Routes panel patch bay is exactly what the router does.
@@ -422,7 +556,10 @@ ignored — what you see in the Routes panel patch bay is exactly what the route
 **Goal:** Guitar into a pitch-shifter and a delay, both running in parallel, pitch goes to
 Amp 1, delay's two outputs go to Amps 1 and 2.
 
-**Go to the Routes panel.** Drag cables:
+Set the preset's **Mode** to `Mix / Route`, open the **Routes panel**, and drag cables from
+Returns (left) to Sends (right):
+
+![Routes panel with a parallel split](docs/img/routes-example-e.png)
 
 ```
 Return 1 (guitar)    →  Send 5 (Pitch IN)
@@ -432,8 +569,9 @@ Return 4 (Delay OUT L) → Send 14 (Amp 1)         ← pitch and delay both into
 Return 8 (Delay OUT R) → Send 13 (Amp 2)
 ```
 
-Mode = Mix / Route. Send to LR. This kind of web isn't describable with loop groups — it's a
-matrix, so use Mix/Route.
+Each Return's cable count shows on its pill (GTR IN ×2 = split two ways); click a cable to
+remove it; the footer tracks totals. **Send to LR** when it matches your head. This kind of
+web isn't describable with loop groups — it's a matrix, so use Mix/Route.
 
 ### Example F: MIDI-controlled expression pedal volume
 
@@ -455,10 +593,11 @@ hardware.
 
 ---
 
-## 6. Amp switching, trim, gain
+## 7. Amp switching, trim, gain
 
-**AMP Switch Overrides** (Settings → Preset Mode card). The router has 4 isolated amp-channel
-switch outputs on the back. Each preset can set each switch to:
+**AMP Switch Overrides** (Settings → Preset Mode card, pictured in
+[Section 3](#3-editor-ui-tour)). The router has 4 isolated amp-channel switch outputs on
+the back. Each preset can set each switch to:
 - **NONE** (don't care — whatever the amp is doing stays)
 - **FORCE 1** (close the channel switch — typically selects the amp's dirty channel)
 - **FORCE 2** (open the switch — typically selects clean channel)
@@ -468,19 +607,26 @@ just closes or opens a relay.
 
 **Trim** (Trim panel). 16 vertical faders controlling Return (input) attenuation. Range
 **0** (unity, no change) to **33** (mute). Applies after the Return jack, before the router
-matrix. Use it to level-match pedals whose outputs differ in volume. Channels 1–2 don't have
-trim hardware; their faders are disabled.
+matrix. Use it to level-match pedals whose outputs differ in volume:
+
+![Trim panel](docs/img/trim-panel.png)
+
+Channels 1–2 don't have trim hardware; their faders are disabled (greyed out above). A
+fader dragged to 33 shows **MUTE**.
 
 **Gain** (Gain panel). 8 vertical faders for Sends **7–14** only (the channels with actual
 gain stages). The device stores **0–127** (default 127). Pre-amp-like boost for a channel's
-output — useful for making up level loss when a Return feeds several Sends in parallel.
+output — useful for making up level loss when a Return feeds several Sends in parallel:
+
+![Gain panel](docs/img/gain-panel.png)
 
 ---
 
-## 7. Loop definitions (Define Loops panel)
+## 8. Loop definitions (Define Loops panel)
 
 30 entries, one per physical pedal or amp in your rig. Edit once per rig, reused across all
-256 presets.
+256 presets. (Pictured in [Example A](#example-a-simple-3-pedal-guitar-chain) and
+[the 14-pedal rig](#5-the-big-one-a-14-pedal-midi-switchable-rig).)
 
 | Column | What |
 |---|---|
@@ -496,7 +642,8 @@ reflected on the physical LEDs next time you load a preset using that loop.
 
 ### Live vs Capture-time source
 
-At the top of the Loops panel is a **Source** toggle:
+At the top of the Loops panel is a **Source** toggle (visible in the
+[rig screenshot](docs/img/rig14-loops.png)):
 
 - **● Live device** — the loop definitions (and the global wiring ties) shown are read live
   off the connected Router. This is the default after Connect.
@@ -509,26 +656,36 @@ the wiring ties in Settings. (Before you've connected, only Capture-time is avai
 
 ---
 
-## 8. Global settings
+## 9. Global settings
 
-The Settings panel contains a handful of global (not-per-preset) controls:
+The Settings panel contains a handful of global (not-per-preset) controls. **Unlike preset
+edits, these write to the device the moment you change them** — there is no Send step, and
+the editor asks you to confirm the first change each session.
 
-- **Unbuffered Wiring Ties (Global).** Four hardware jumpers built into the router. Changing
-  a dropdown transmits immediately.
-  - *Front/Rear Tie* — connects the front-panel Return 1 jack directly to the rear-panel
-    Return 1 jack, letting the rear jack act as a pass-through.
-  - *IN1↔IN2 Tie* — parallels Returns 1 and 2.
-  - *IN1↔OUT2 Tie* — bypasses the router, connecting Return 1 direct to Send 2 (useful for
-    impedance-sensitive pedals like some wahs).
-  - *IN2↔OUT3 Tie* — similar, Return 2 direct to Send 3.
-- **Global Device Settings.** Device-wide MIDI settings, also write-on-change:
-  - *MIDI Channel* (1–16) — the channel the router listens on for all DIN MIDI control
-    (preset PC#s, loop on/off CCs, amp/gain/trim CCs — see the
-    [MIDI Implementation appendix](#appendix-midi-implementation)). External controllers
-    must transmit on this channel. Same as the front panel's MAIN MENU → Global →
-    MIDI channel.
-  - *Sysex ID* — shown read-only (factory default 122); changing it could orphan
-    external editors, so it stays front-panel-only.
+**Unbuffered Wiring Ties** — four hardware jumpers built into the router:
+
+<img src="docs/img/card-ties.png" width="720">
+
+- *Front/Rear Tie* — connects the front-panel Return 1 jack directly to the rear-panel
+  Return 1 jack, letting the rear jack act as a pass-through.
+- *IN1↔IN2 Tie* — parallels Returns 1 and 2.
+- *IN1↔OUT2 Tie* — bypasses the router, connecting Return 1 direct to Send 2 (useful for
+  impedance-sensitive pedals like some wahs).
+- *IN2↔OUT3 Tie* — similar, Return 2 direct to Send 3.
+
+**Global Device Settings** — device-wide MIDI settings:
+
+<img src="docs/img/card-global.png" width="720">
+
+- *MIDI Channel* (1–16) — the channel the router listens on for all DIN MIDI control
+  (preset PC#s, loop on/off CCs, amp/gain/trim CCs — see the
+  [MIDI appendix](#appendix-midi-implementation)). External controllers must transmit on
+  this channel. Same as the front panel's MAIN MENU → Global → MIDI channel.
+- *Sysex ID* — shown read-only (factory default 122); changing it could orphan external
+  editors, so it stays front-panel-only.
+
+Also in Settings:
+
 - **Global Names** — names for the 16 Return channels, 16 Send channels, and 256 preset
   slots. Cosmetic labels used around the editor.
 - **USB Direct Connection** — Connect / re-read the device, and the current USB status.
@@ -537,7 +694,7 @@ The Settings panel contains a handful of global (not-per-preset) controls:
 
 ---
 
-## 9. Backup, restore, reset, safety
+## 10. Backup, restore, reset, safety
 
 **Connect reads live — no dump needed.** Unlike the DIN editor, you never trigger a "Full
 MIDI Dump." Clicking **Connect** pulls all 256 presets, the 30 loop definitions and the
@@ -573,7 +730,7 @@ The EEPROM PID change from setup is reversible and backed up under `scripts/ARTI
 
 ---
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 **Connect does nothing / "No `/dev/cu.usbserial` device."** The Router isn't enumerated as a
 serial port. Check the USB-B cable is seated, the device is powered on, and that you did the
@@ -595,8 +752,10 @@ unplugged. Click **🔌 Connect** and try again.
 preset when you *re-select* it. After a Send, tap the preset's button on the device (or step
 to another preset and back) to refresh its display. The edit is stored correctly either way.
 
-**Editor won't start / "Address already in use" on port 5005.** A previous editor process is
-still running. `lsof -nP -iTCP:5005 -sTCP:LISTEN -t | xargs kill`, then relaunch.
+**Editor won't start / "Address already in use" on port 5005.** Another editor instance is
+probably running — since v1.0.0 a second launch simply opens the running one in your browser.
+If a *different* app owns the port, free it
+(`lsof -nP -iTCP:5005 -sTCP:LISTEN -t | xargs kill`) or set `FAMC_PORT` to another port.
 
 **Live ⇄ Capture-time toggle: "Live device" is greyed out.** You haven't connected yet, so
 there's no live read — only the capture-time reference is available. Click Connect.
@@ -604,6 +763,12 @@ there's no live read — only the capture-time reference is available. Click Con
 **Sync All reverted a preset I'd changed on the device.** Expected — Sync All rewrites every
 record from the reference. Connect first (to refresh the reference from the live device) if
 you want to keep current device state, or just avoid Sync All and use per-preset Send.
+
+**The device ignores my MIDI foot controller.** Check three things: the controller transmits
+on the router's **MIDI channel** (Settings → Global Device Settings), the front-panel Global
+setting **Allow MIDI CMDS** is YES (factory default), and you're using the loop CCs from the
+[MIDI appendix](#appendix-midi-implementation) (defined loops are CC#71–100 — *not* the
+button numbers).
 
 ---
 
@@ -660,6 +825,7 @@ From the official manual's MIDI Implementation chart (pp. 49–52):
 | Channel 7–14 volume | CC#107–114 | 0–127 | fixed expression mapping (CC = 100 + chan) |
 
 So every loop in a preset can be switched remotely with no configuration: e.g. defined
-Loop #05 toggles with CC#75 (127 = on, 0 = off). A complete worked rig — guitar in,
-fourteen pedal loops on channels 2–15, output on Send 16, all MIDI-switchable — is in
-**[docs/RIG_SETUP.md](docs/RIG_SETUP.md)**.
+Loop #05 toggles with CC#75 (127 = on, 0 = off). The complete worked rig — guitar in,
+fourteen pedal loops on channels 2–15, output on Send 16, all MIDI-switchable — is
+[Section 5](#5-the-big-one-a-14-pedal-midi-switchable-rig) of this guide, with a condensed
+reference in **[docs/RIG_SETUP.md](docs/RIG_SETUP.md)**.
