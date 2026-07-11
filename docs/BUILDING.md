@@ -13,7 +13,10 @@ you're on.
 `.github/workflows/build.yml` builds all three platforms:
 
 - **On demand:** GitHub → Actions → *Build desktop apps* → *Run workflow*. Download
-  the three artifacts from the run page (or `gh run download`).
+  the three artifacts from the run page (or `gh run download`). Artifacts are kept
+  7 days and count against the account's Actions **storage quota** — if uploads fail
+  with "storage quota has been hit", wait for the 6–12-hourly recalculation or use
+  the tag/release path (release assets are free on public repos and bypass the quota).
 - **Release:** push a version tag and the archives are attached to a GitHub Release:
 
   ```bash
