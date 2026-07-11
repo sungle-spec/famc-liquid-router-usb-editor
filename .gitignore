@@ -15,5 +15,9 @@ __pycache__/
 *.dylib
 *.o
 
+# PyInstaller output
+build/
+dist/
+
 # NOTE: scripts/ARTIFACTS/ is intentionally tracked here — it holds reference
 # data (EEPROM backups, matched v6/DIN dump pairs, the protocol capture).

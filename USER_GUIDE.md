@@ -203,6 +203,28 @@ device. No file to load, no dump to trigger.
 Now you have a working baseline. Edit anything and click **⬆ Send to LR** to write it back —
 the device acknowledges every write.
 
+### Desktop apps & other platforms
+
+Prefer not to touch Python at all? Standalone **desktop builds** for macOS, Linux and
+Windows are on the project's GitHub Releases page (or build them yourself — see
+[docs/BUILDING.md](docs/BUILDING.md)). Double-click the app and it opens this same editor
+in your browser. The builds are unsigned: on macOS right-click → Open the first time; on
+Windows click "More info" → "Run anyway" past SmartScreen.
+
+Per-OS first-run notes:
+
+- **macOS** — needs the one-time EEPROM PID change above (Step 1) so Apple's built-in
+  driver exposes the serial port.
+- **Linux** — the kernel's `ftdi_sio` driver exposes the Router as `/dev/ttyUSB0`. Give
+  your user serial permission once: `sudo usermod -a -G dialout $USER`, then log out and
+  back in. If the device is still at FAMC's custom PID, either do the EEPROM step (Step 1)
+  or teach the driver the ID: `echo 0403 87c1 | sudo tee
+  /sys/bus/usb-serial/drivers/ftdi_sio/new_id`.
+- **Windows** — FTDI's VCP driver enumerates the Router as a COM port; the editor finds it
+  by the FTDI vendor ID. If you need the EEPROM step, FTDI's free **FT_Prog** GUI can do
+  the same PID change without Python. (Windows/Linux have not yet been verified against a
+  live Router — macOS has; please report results.)
+
 ---
 
 ## 3. Editor UI tour

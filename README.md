@@ -119,10 +119,18 @@ to a rack. `app_patches`-style verification: `bash` the reviewer's `verify_secur
 ## Cross-platform & packaging
 
 Port discovery covers macOS (`/dev/cu.usbserial-*`), Linux (`/dev/ttyUSB*`) and Windows (FTDI VID
-via `pyserial`). A PyInstaller spec (`packaging/famc_editor.spec`) bundles everything into a
-no-terminal app that auto-opens the browser (`pip install pyinstaller && pyinstaller
-packaging/famc_editor.spec`); signing + per-OS testing are the remaining manual steps. Protocol
-round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
+via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
+
+### Desktop builds (mac / Linux / Windows)
+
+Standalone no-terminal apps — **the exact same editor**: the binary starts the local server and
+auto-opens your browser, identical to `python app.py`. Built by GitHub Actions
+(`.github/workflows/build.yml`): run the *Build desktop apps* workflow for artifacts, or push a
+`v*` tag to publish a GitHub Release with all three archives (`.app` zip for macOS arm64, `tar.gz`
+for Linux, folder zip for Windows). Local builds: `pyinstaller packaging/famc_editor.spec` (builds
+only the OS you're on). Binaries are **unsigned** — macOS: right-click → Open the first time;
+Windows: SmartScreen → "More info" → "Run anyway". Full build/signing/per-OS notes:
+**[docs/BUILDING.md](docs/BUILDING.md)**.
 
 ## Layout
 
@@ -134,7 +142,9 @@ round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip unit tests (`pytest`) |
-| `packaging/` | PyInstaller spec for a standalone app |
+| `packaging/` | PyInstaller spec for the standalone desktop apps |
+| `docs/BUILDING.md` | desktop-build guide: CI artifacts/releases, local builds, signing, per-OS notes |
+| `.github/workflows/build.yml` | CI matrix building the mac/Linux/Windows apps |
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |

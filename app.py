@@ -44,10 +44,18 @@ from functools import wraps
 from collections import defaultdict
 from flask import Flask, jsonify, request, render_template_string, abort, send_file
 
-# Resource base — works both from source and inside a PyInstaller one-file build
-# (bundled data lands under sys._MEIPASS). Use APP_DIR for any bundled asset.
+# Resource base — works both from source and inside a PyInstaller build (bundled
+# data lands under sys._MEIPASS). Use APP_DIR for any bundled asset.
 APP_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 from flask_socketio import SocketIO
+
+# Application version — shown in /api/state and the startup log, and stamped into
+# the macOS bundle by packaging/famc_editor.spec (which parses this line).
+APP_VERSION = '1.0.0'
+
+# Server port, read ONCE here so the origin/CORS guards below and __main__ agree.
+# Override with FAMC_PORT; the guards derive from it, so a custom port still works.
+PORT = int(os.environ.get('FAMC_PORT', '5005'))
 
 # ── Routing protocol ───────────────────────────────────────────────────────────
 ADD_TERMS = [1, 0, 2, 1]   # indexed by (out_ch-1)//4
@@ -832,13 +840,14 @@ app=Flask(__name__); app.config['SECRET_KEY']='lrv10'
 # It must only ever be reachable from this machine — restrict Socket.IO CORS to
 # the two local origins, bind localhost (see __main__), and guard every state-
 # changing route with an Origin/Host allow-list + a per-process CSRF token.
-ALLOWED_ORIGINS = ['http://127.0.0.1:5005', 'http://localhost:5005']
+# Both allow-lists derive from PORT so FAMC_PORT overrides keep working.
+ALLOWED_ORIGINS = [f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}']
 socketio=SocketIO(app,cors_allowed_origins=ALLOWED_ORIGINS,async_mode='threading')
 
 # Per-process CSRF token (a fresh one each launch is fine for a single-user tool).
 CSRF_TOKEN = secrets.token_urlsafe(32)
 DEBUG_ENDPOINTS = False          # flipped on by --debug in __main__
-_LOCAL_HOSTS = {'127.0.0.1:5005', 'localhost:5005', '127.0.0.1', 'localhost'}
+_LOCAL_HOSTS = {f'127.0.0.1:{PORT}', f'localhost:{PORT}', '127.0.0.1', 'localhost'}
 
 def _is_local_request():
     """Reject requests whose Origin (preferred) or Host header isn't local —
@@ -882,7 +891,8 @@ def conn_state():
             'port': port,
             'presets': len(dump_map),
             'source': aux_source,
-            'loaded': bool(dump_map)}
+            'loaded': bool(dump_map),
+            'version': APP_VERSION}
 
 def emit_conn_state():
     try: socketio.emit('conn_state', conn_state())
@@ -3413,21 +3423,50 @@ init();
 </body>
 </html>'''
 
+def _existing_instance(port):
+    """True if the port is already serving THIS editor (its /api/state answers).
+    Lets a second launch of the packaged app just front the running one instead
+    of dying silently on 'Address already in use' (console=False builds)."""
+    try:
+        from urllib.request import urlopen
+        import json as _json
+        with urlopen(f'http://127.0.0.1:{port}/api/state', timeout=2) as r:
+            return 'version' in _json.loads(r.read().decode())
+    except Exception:
+        return False
+
 if __name__=='__main__':
     # --debug enables /api/send_raw (arbitrary bytes to the device); off by default.
     DEBUG_ENDPOINTS = '--debug' in sys.argv
     # Localhost-only by default — this is an unauthenticated tool that writes to
     # your hardware. Override with FAMC_HOST=0.0.0.0 ONLY if you understand the risk.
     host = os.environ.get('FAMC_HOST', '127.0.0.1')
-    port = int(os.environ.get('FAMC_PORT', '5005'))
-    log('info',f"FAMC Liquid Router A-16 — USB Direct Editor (read/write) — {platform.system()}")
-    log('info',f'Open http://localhost:{port}  (bound to {host}'
+    log('info',f"FAMC Liquid Router A-16 — USB Direct Editor v{APP_VERSION} "
+               f"(read/write) — {platform.system()}")
+    log('info',f'Open http://localhost:{PORT}  (bound to {host}'
                f'{"; send_raw debug ON" if DEBUG_ENDPOINTS else ""})')
+    want_browser = os.environ.get('FAMC_NO_BROWSER') != '1' and '--debug' not in sys.argv
+    # Single-instance: if an editor is already serving this port, front it and exit.
+    if _existing_instance(PORT):
+        log('info', f'Editor already running on port {PORT} — opening it instead.')
+        if want_browser:
+            try:
+                import webbrowser
+                webbrowser.open(f'http://localhost:{PORT}/')
+            except Exception:
+                pass
+        sys.exit(0)
     # Auto-open the browser unless headless/debug or explicitly disabled.
-    if os.environ.get('FAMC_NO_BROWSER') != '1' and '--debug' not in sys.argv:
+    if want_browser:
         try:
             import webbrowser, threading as _th
-            _th.Timer(1.0, lambda: webbrowser.open(f'http://localhost:{port}/')).start()
+            _th.Timer(1.0, lambda: webbrowser.open(f'http://localhost:{PORT}/')).start()
         except Exception:
             pass
-    socketio.run(app,host=host,port=port,debug=False,allow_unsafe_werkzeug=True)
+    try:
+        socketio.run(app,host=host,port=PORT,debug=False,allow_unsafe_werkzeug=True)
+    except OSError as e:
+        # Port taken by something that isn't us — say so instead of dying silently.
+        log('error', f'Cannot bind {host}:{PORT} ({e}). Another app owns the port — '
+                     f'free it or set FAMC_PORT to a different port.')
+        sys.exit(1)
