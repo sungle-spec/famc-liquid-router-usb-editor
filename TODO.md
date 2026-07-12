@@ -162,9 +162,16 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
       already-running instance instead of dying silently; clear error if the port is
       owned by another app. `docs/BUILDING.md` documents everything.
 - [ ] **Manual (needs machines/identities):** codesign+notarize the mac .app, optionally
-      sign the Windows .exe (steps in docs/BUILDING.md); verify Windows/Linux against a
-      live Router (port discovery + EEPROM step); add a `macos-13` matrix entry if an
-      Intel-mac build is wanted; app icons (none exist) are a cosmetic follow-up.
+      sign the Windows .exe; verify Windows/Linux against a live Router (port discovery +
+      EEPROM step); add a `macos-13` matrix entry if an Intel-mac build is wanted; app
+      icons (none exist) are a cosmetic follow-up.
+- [x] **Split out (2026-07-12):** all packaging/CI moved to the separate
+      [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)
+      repo (spec + workflow + BUILDING.md); this repo is the web editor only. Its CI checks
+      this repo out as `./src`. Both repos are currently PRIVATE, so the desktop CI needs a
+      `SRC_REPO_TOKEN` secret (fine-grained PAT, Contents:read on this repo) — or make the
+      repos public (also lifts the 10× macOS-minutes billing and the parked artifact quota
+      pressure).
 
 ---
 

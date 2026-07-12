@@ -213,9 +213,10 @@ the device acknowledges every write.
 ### Desktop apps & other platforms
 
 Prefer not to touch Python at all? Standalone **desktop builds** for macOS, Linux and
-Windows are on the project's GitHub Releases page (or build them yourself — see
-[docs/BUILDING.md](docs/BUILDING.md)). Double-click the app and it opens this same editor
-in your browser. The builds are unsigned: on macOS right-click → Open the first time; on
+Windows live in the companion repo
+[famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop) —
+download from its Releases page, or build them yourself (its `BUILDING.md` has the
+steps). Double-click the app and it opens this same editor in your browser. The builds are unsigned: on macOS right-click → Open the first time; on
 Windows click "More info" → "Run anyway" past SmartScreen.
 
 Per-OS first-run notes:

@@ -1,7 +1,7 @@
 # Dev/test dependencies (on top of requirements.txt)
 pytest>=7.0
-# Packaging (optional, for building a standalone app — see packaging/)
-pyinstaller>=6.0
+# Desktop packaging moved to the famc-liquid-router-desktop repo (it installs
+# pyinstaller itself).
 # Docs screenshots (optional — scripts/gen_screenshots.py; also needs
 # `playwright install chromium` once)
 playwright>=1.40

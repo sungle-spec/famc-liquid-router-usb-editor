@@ -124,13 +124,11 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
 ### Desktop builds (mac / Linux / Windows)
 
 Standalone no-terminal apps — **the exact same editor**: the binary starts the local server and
-auto-opens your browser, identical to `python app.py`. Built by GitHub Actions
-(`.github/workflows/build.yml`): run the *Build desktop apps* workflow for artifacts, or push a
-`v*` tag to publish a GitHub Release with all three archives (`.app` zip for macOS arm64, `tar.gz`
-for Linux, folder zip for Windows). Local builds: `pyinstaller packaging/famc_editor.spec` (builds
-only the OS you're on). Binaries are **unsigned** — macOS: right-click → Open the first time;
-Windows: SmartScreen → "More info" → "Run anyway". Full build/signing/per-OS notes:
-**[docs/BUILDING.md](docs/BUILDING.md)**.
+auto-opens your browser, identical to `python app.py`. This repo stays the web editor; all
+packaging lives in the companion repo
+**[famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)** —
+its CI checks this repo out and freezes it per OS. Get builds from that repo's Releases (or its
+*Build desktop apps* workflow); build/signing/per-OS notes are in its `BUILDING.md`.
 
 ## Layout
 
@@ -143,9 +141,7 @@ Windows: SmartScreen → "More info" → "Run anyway". Full build/signing/per-OS
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip unit tests (`pytest`) |
-| `packaging/` | PyInstaller spec for the standalone desktop apps |
-| `docs/BUILDING.md` | desktop-build guide: CI artifacts/releases, local builds, signing, per-OS notes |
-| `.github/workflows/build.yml` | CI matrix building the mac/Linux/Windows apps |
+| [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop) | *(separate repo)* PyInstaller spec + CI building the mac/Linux/Windows desktop apps from this source |
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |
