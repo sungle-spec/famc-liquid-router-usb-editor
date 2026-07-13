@@ -121,15 +121,6 @@ to a rack. `app_patches`-style verification: `bash` the reviewer's `verify_secur
 Port discovery covers macOS (`/dev/cu.usbserial-*`), Linux (`/dev/ttyUSB*`) and Windows (FTDI VID
 via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
 
-### Desktop builds (mac / Linux / Windows)
-
-Standalone no-terminal apps — **the exact same editor**: the binary starts the local server and
-auto-opens your browser, identical to `python app.py`. This repo stays the web editor; all
-packaging lives in the companion repo
-**[famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)** —
-its CI checks this repo out and freezes it per OS. Get builds from that repo's Releases (or its
-*Build desktop apps* workflow); build/signing/per-OS notes are in its `BUILDING.md`.
-
 ## Layout
 
 | Path | What |
@@ -141,7 +132,6 @@ its CI checks this repo out and freezes it per OS. Get builds from that repo's R
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip unit tests (`pytest`) |
-| [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop) | *(separate repo)* PyInstaller spec + CI building the mac/Linux/Windows desktop apps from this source |
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |

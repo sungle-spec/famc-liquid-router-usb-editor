@@ -148,30 +148,18 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
       channels 2–15 (defined loops 2–15 → **CC#72–85**), output on Send 16, one
       Loop/Switcher preset using all 16 Group-1 slots.
 
-## 7. Desktop builds — mac/Linux/Windows (2026-07-11)
-- [x] **CI matrix** `.github/workflows/build.yml`: macos-14 (arm64) / ubuntu-22.04 /
-      windows-2022, Python 3.11, `pytest` gate, PyInstaller one-dir build, artifacts
-      always; pushing a `v*` tag publishes a GitHub Release with all three archives.
-      The binaries run the identical `app.py` — server + browser auto-open (1:1 web UI).
-- [x] **Spec hardened** (`packaging/famc_editor.spec`): ROOT from `SPECPATH` (build from
-      anywhere), version parsed from `APP_VERSION` in app.py into the mac bundle plist,
-      output renamed `famc-lr-editor`, one-dir wording fixed.
-- [x] **app.py frozen-app fixes:** `APP_VERSION` (in `/api/state` + startup log);
-      `FAMC_PORT` now read once and the CSRF/origin allow-lists derive from it (was
-      hardcoded `:5005` — custom ports 403'd every write); second launch fronts the
-      already-running instance instead of dying silently; clear error if the port is
-      owned by another app. `docs/BUILDING.md` documents everything.
-- [ ] **Manual (needs machines/identities):** codesign+notarize the mac .app, optionally
-      sign the Windows .exe; verify Windows/Linux against a live Router (port discovery +
-      EEPROM step); add a `macos-13` matrix entry if an Intel-mac build is wanted; app
-      icons (none exist) are a cosmetic follow-up.
-- [x] **Split out (2026-07-12):** all packaging/CI moved to the separate
-      [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)
-      repo (spec + workflow + BUILDING.md); this repo is the web editor only. Its CI checks
-      this repo out as `./src`. Both repos are currently PRIVATE, so the desktop CI needs a
-      `SRC_REPO_TOKEN` secret (fine-grained PAT, Contents:read on this repo) — or make the
-      repos public (also lifts the 10× macOS-minutes billing and the parked artifact quota
-      pressure).
+## 7. Desktop builds — PARKED (2026-07-13)
+- **Parked by user decision; both repos stay private.** All desktop packaging/CI lives in
+  the separate [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)
+  repo (PyInstaller spec + 3-OS workflow + BUILDING.md — its docs carry the full history);
+  this repo is the web editor only, and README/USER_GUIDE no longer mention the builds.
+  The frozen-app hardening (APP_VERSION, port-derived origin guards, single-instance) stays
+  in `app.py` because the web version benefits too.
+- **To resume:** the desktop CI checks this repo out as `./src`, so while both repos are
+  private it needs a `SRC_REPO_TOKEN` Actions secret (fine-grained PAT, Contents:read on
+  this repo). Also still open there: Actions artifact-quota wait (or tag-release path),
+  codesign/notarize + Windows signing, Windows/Linux live-device verification, optional
+  macos-13 Intel entry, app icons.
 
 ---
 

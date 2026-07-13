@@ -210,16 +210,9 @@ device. No file to load, no dump to trigger.
 Now you have a working baseline. Edit anything and click **⬆ Send to LR** to write it back —
 the device acknowledges every write.
 
-### Desktop apps & other platforms
+### Other platforms
 
-Prefer not to touch Python at all? Standalone **desktop builds** for macOS, Linux and
-Windows live in the companion repo
-[famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop) —
-download from its Releases page, or build them yourself (its `BUILDING.md` has the
-steps). Double-click the app and it opens this same editor in your browser. The builds are unsigned: on macOS right-click → Open the first time; on
-Windows click "More info" → "Run anyway" past SmartScreen.
-
-Per-OS first-run notes:
+The editor runs anywhere Python does. Per-OS first-run notes:
 
 - **macOS** — needs the one-time EEPROM PID change above (Step 1) so Apple's built-in
   driver exposes the serial port.
