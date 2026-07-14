@@ -130,7 +130,6 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |
-| `FORUM_POST.md` | shareable write-up: running the LF+ Editor natively on Apple Silicon |
 | `TODO.md` | detailed next-steps |
 | `scripts/` | the reverse-engineering + diagnostic tools (`lr_v6.py`, `lr_usb.py`, `lf_interpose.c`, `capture_din.py`, …) |
 | `scripts/ARTIFACTS/` | reference data: EEPROM backups, matched v6/DIN dump pairs, protocol capture |
