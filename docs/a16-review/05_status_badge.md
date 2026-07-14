@@ -2,7 +2,7 @@
 
 ## Observed (UAT T03)
 Header badge says **"NOT CONNECTED / no dump loaded"** while the activity log says
-**"USB Direct: 256 live presets from /dev/cu.usbserial-LRXMUURQ"**. Two indicators,
+**"USB Direct: 256 live presets from /dev/cu.usbserial-…"**. Two indicators,
 two different truths. The badge is what a user trusts before pressing Send.
 
 ## Cause
@@ -19,7 +19,7 @@ Server side (Socket.IO) — emit on every transition:
 def emit_conn_state():
     socketio.emit('conn_state', {
         'connected': bool(_serial_is_open()),     # real port state
-        'port': _current_port or None,            # e.g. '/dev/cu.usbserial-LRXMUURQ'
+        'port': _current_port or None,            # e.g. '/dev/cu.usbserial-XXXXXXXX'
         'presets': len(_presets) if _presets else 0,
         'source': _aux_source,                    # 'live' | 'capture'
     })

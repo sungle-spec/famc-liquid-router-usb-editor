@@ -1,9 +1,9 @@
 # FAMC Liquid Router A‑16 USB Editor — Improvement Plan & UAT
 
-**Repo:** `sungle-spec/famc-liquid-router-usb-editor` (private)
+**Repo:** `sungle-spec/famc-liquid-router-usb-editor`
 **Reviewed:** live editor at `http://localhost:5005/` + all repo docs + `app.py` (2895 lines)
 **Reviewer findings date:** 2026‑06‑10
-**Firmware under test:** A‑16 v1.89 · device `/dev/cu.usbserial-LRXMUURQ`
+**Firmware under test:** A‑16 v1.89 · device `/dev/cu.usbserial-…`
 
 This document is ordered so you can execute top‑to‑bottom. Each item has: **what**, **why**, **risk if ignored**, **fix**, **effort**. Code for the P0/P1 items ships alongside this file (`app_patches/`).
 
@@ -59,7 +59,7 @@ The gap between "works on my bench" and "commercially viable" is almost entirely
 - **Effort:** ~2 hrs; needs a look at the client state model I couldn't fully read.
 
 ### 2.3 Status badge contradicts the log
-- **Observed:** header reads **"NOT CONNECTED / no dump loaded"** while the activity log shows **"USB Direct: 256 live presets from /dev/cu.usbserial-LRXMUURQ"** loaded at startup.
+- **Observed:** header reads **"NOT CONNECTED / no dump loaded"** while the activity log shows **"USB Direct: 256 live presets from /dev/cu.usbserial-…"** loaded at startup.
 - **Why it matters:** the badge is the user's at‑a‑glance "am I about to write to live hardware?" indicator. If it's wrong, every Send is a guess.
 - **Fix:** drive the badge from a single source of truth (the server connection state echoed over Socket.IO), not from two independent flags. (Notes in `app_patches/05_status_badge.md`.)
 - **Effort:** ~1 hr.

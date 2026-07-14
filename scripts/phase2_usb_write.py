@@ -12,6 +12,10 @@ Usage:
     python scripts/phase2_usb_write.py                 # write 'USBWRITE' to preset 255
     python scripts/phase2_usb_write.py --name HELLO --preset 255
     python scripts/phase2_usb_write.py --restore       # put the original name back
+
+NOTE: historical research script (superseded by app.py's write path). It imports
+helpers from a phase2_bracket module that was never committed, so it documents
+the experiment rather than running out of the box.
 """
 import sys, time, glob, argparse
 sys.path.insert(0, 'scripts')

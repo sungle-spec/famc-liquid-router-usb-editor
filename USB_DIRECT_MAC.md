@@ -69,7 +69,7 @@ e.close()
 ```
 
 Unplug/replug the USB cable. The device now appears as `/dev/cu.usbserial-<SN>`
-(Router serial `LRXMUURQ`, Foot `LFXONA34`). Backups live at
+(`<SN>` = the unit's FTDI serial number). Backups live at
 `scripts/ARTIFACTS/eeprom_backup_87c1.bin` (Router) and `eeprom_backup_LF_87c0.bin`
 (Foot).
 

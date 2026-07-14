@@ -3,7 +3,7 @@
 Phase 0d — capture the auto-dump via the native kernel VCP port.
 
 After rewriting the EEPROM PID to 0x6015, the stock AppleUSBFTDI driver
-exposes the LR as /dev/cu.usbserial-LRXMUURQ. This opens it with pyserial
+exposes the LR as /dev/cu.usbserial-<SN>. This opens it with pyserial
 (real kernel VCP open -> DTR/RTS asserted the same way the Windows driver
 did) and listens for the connect-time auto-dump.
 

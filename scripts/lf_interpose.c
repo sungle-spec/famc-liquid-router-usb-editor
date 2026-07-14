@@ -18,6 +18,8 @@
 #include <stdarg.h>
 #include <pthread.h>
 
+/* Absolute path — the injected app's cwd is not the repo. Point it wherever you
+ * want the capture; move it into scripts/ARTIFACTS/ afterwards. */
 #define LOGPATH "/tmp/lf_dyld_capture.txt"
 #define IOSSIOSPEED _IOW('T', 2, unsigned int)  /* set arbitrary baud */
 

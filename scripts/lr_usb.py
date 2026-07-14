@@ -4,7 +4,7 @@ Liquid Router USB-Direct transport (read path) — reverse-engineered 2026-06-09
 from the LF+ Editor's live serial traffic (DYLD-interposer capture).
 
 Protocol (raw framed serial over the native FTDI VCP port):
-  port  : /dev/cu.usbserial-LRXMUURQ   (device EEPROM PID set to 0x6015)
+  port  : /dev/cu.usbserial-*   (device EEPROM PID set to 0x6015)
   baud  : 230400, 8N1, DTR+RTS asserted
   frame : F0 00 00 <MODEL> <dir> .. <cmd> .. F7   MODEL: Router=0x7A, Foot=0x7C
           dir byte[1]: 00=host->device, 05=device->host
@@ -30,7 +30,7 @@ GET_CMDS = [msg(MODEL_LR, 0x0F, 0x0F, x) for x in (0xCA, 0x05, 0x0D, 0x0F)]
 
 
 def find_port():
-    for p in glob.glob('/dev/cu.usbserial-LRXMUURQ') + glob.glob('/dev/cu.usbserial-*'):
+    for p in glob.glob('/dev/cu.usbserial-*'):
         return p
     return None
 
@@ -96,7 +96,7 @@ def main():
     args = ap.parse_args()
     port = find_port()
     if not port:
-        print('No /dev/cu.usbserial-LRXMUURQ (device at 0x6015 + plugged in?)'); sys.exit(2)
+        print('No /dev/cu.usbserial-* (device at 0x6015 + plugged in?)'); sys.exit(2)
     print(f'Port {port} @ {BAUD} baud — connecting (handshake puts device in Editor Mode)...')
     data = connect_and_dump(port)
     print(f'Received {len(data)} bytes')

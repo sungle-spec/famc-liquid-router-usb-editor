@@ -158,30 +158,28 @@ Unlike the original DIN/MIDI editor, this one needs no MIDI interface — just t
 that came with the Router. There's a **one-time** preparation step so macOS sees the Router
 as a serial port.
 
-### Step 1 — one-time EEPROM PID change
+### Step 1 — one-time EEPROM PID change (macOS)
 
 FAMC's Mac driver was an FTDI kernel extension that won't load on Apple Silicon. Instead we
 rewrite the Router's FTDI chip USB Product ID from FAMC's custom value to the standard FT-X
 value `0x6015`, so **Apple's own built-in driver** exposes it as a serial port. It's
 reversible and the EEPROM is backed up.
 
+Use the **guided wizard** — it auto-backs-up the EEPROM, verifies every step, and is a
+dry-run unless you pass `--write`:
+
 ```bash
 brew install libusb
-python3 -m pip install pyftdi pyusb
+.venv/bin/pip install pyftdi pyusb
+python scripts/eeprom_setup.py status            # show the current PID
+python scripts/eeprom_setup.py setup --write     # back up + verify, then write 0x6015
 ```
-```python
-from pyftdi.ftdi import Ftdi
-from pyftdi.eeprom import FtdiEeprom
-for pid in range(0x87C0, 0x87C7):
-    try: Ftdi.add_custom_product(0x0403, pid)
-    except ValueError: pass
-e = FtdiEeprom(); e.open('ftdi://0x0403:0x87c1/1')                       # Router
-open('scripts/ARTIFACTS/eeprom_backup_87c1.bin','wb').write(bytes(e.data))  # BACK UP FIRST
-e.set_property('product_id', 0x6015); e.commit(dry_run=False); e.close()
-```
-Unplug/replug the USB-B cable → the Router appears as `/dev/cu.usbserial-LRXMUURQ`. You only
-ever do this once. Full details (and how to revert) are in
-**[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)** and the [README](README.md).
+
+Unplug/replug the USB-B cable → the Router appears as `/dev/cu.usbserial-XXXXXXXX`
+(the suffix is your unit's FTDI serial number). You only ever do this once. To undo it,
+`python scripts/eeprom_setup.py revert --from scripts/ARTIFACTS/<your-backup>.bin --write`.
+The raw `pyftdi` route and the full background live in
+**[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
 
 ### Step 2 — launch the editor
 
@@ -190,11 +188,10 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python app.py            # serves on http://localhost:5005 (and opens your browser)
 ```
-It opens **http://localhost:5005** automatically. The editor is **localhost-only** (it can write
-to your hardware, so it deliberately isn't reachable from the rest of the network) and works fully
-**offline** — no internet needed next to the rack. The one-time EEPROM step (Step 1) can also be
-done with the guided helper `python scripts/eeprom_setup.py setup --write` (auto-backs-up and
-verifies first; dry-run without `--write`).
+It opens **http://localhost:5005** automatically (`./run.sh` does the same in one command —
+see **[GETTING_STARTED.md](GETTING_STARTED.md)**). The editor is **localhost-only** (it can
+write to your hardware, so it deliberately isn't reachable from the rest of the network) and
+works fully **offline** — no internet needed next to the rack.
 
 ### Step 3 — connect
 
@@ -221,10 +218,12 @@ The editor runs anywhere Python does. Per-OS first-run notes:
   back in. If the device is still at FAMC's custom PID, either do the EEPROM step (Step 1)
   or teach the driver the ID: `echo 0403 87c1 | sudo tee
   /sys/bus/usb-serial/drivers/ftdi_sio/new_id`.
-- **Windows** — FTDI's VCP driver enumerates the Router as a COM port; the editor finds it
-  by the FTDI vendor ID. If you need the EEPROM step, FTDI's free **FT_Prog** GUI can do
-  the same PID change without Python. (Windows/Linux have not yet been verified against a
-  live Router — macOS has; please report results.)
+- **Windows** — **install the FAMC drivers first** (they're packaged with the original
+  FAMC editor download): they bind the Router's USB ID as a COM port, and this editor
+  then finds it by the FTDI vendor ID — no EEPROM change needed. If your Router already
+  had the macOS EEPROM step done, Windows' standard FTDI VCP driver picks it up instead;
+  either state works. (Windows/Linux have not yet been verified against a live Router —
+  macOS has; please report results.)
 
 ---
 

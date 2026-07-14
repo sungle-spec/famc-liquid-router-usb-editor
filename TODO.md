@@ -126,8 +126,8 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
       `scripts/ARTIFACTS/` if a revert is ever needed.
 
 ## 6. Global device settings + rig docs (2026-06-12)
-- [x] **Official manual read end-to-end** (`<local folder>/
-      liquidrouter.pdf`): Global Menu pp. 34–38, full MIDI Implementation chart pp. 49–52
+- [x] **Official manual read end-to-end** (official FAMC Liquid Router manual PDF,
+      local copy): Global Menu pp. 34–38, full MIDI Implementation chart pp. 49–52
       (loops switch via CC#37–68 by slot / **CC#71–100 by definition**; PC + CC#0 bank;
       amps CC#17–20; gain CC#1–16; trim CC#21–36). Chart now mirrored in
       `USER_GUIDE.md` appendix + `docs/RIG_SETUP.md`.
@@ -149,9 +149,9 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
       Loop/Switcher preset using all 16 Group-1 slots.
 
 ## 7. Desktop builds — PARKED (2026-07-13)
-- **Parked by user decision; both repos stay private.** All desktop packaging/CI lives in
-  the separate [famc-liquid-router-desktop](https://github.com/sungle-spec/famc-liquid-router-desktop)
-  repo (PyInstaller spec + 3-OS workflow + BUILDING.md — its docs carry the full history);
+- **Parked by user decision.** All desktop packaging/CI lives in the separate
+  `famc-liquid-router-desktop` repo (private companion; PyInstaller spec + 3-OS
+  workflow + BUILDING.md — its docs carry the full history);
   this repo is the web editor only, and README/USER_GUIDE no longer mention the builds.
   The frozen-app hardening (APP_VERSION, port-derived origin guards, single-instance) stays
   in `app.py` because the web version benefits too.

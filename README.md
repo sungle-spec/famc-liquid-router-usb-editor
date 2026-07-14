@@ -8,10 +8,13 @@ Apple Developer account.
 FAMC went out of business and never released a working editor for modern macOS. This
 project reverse-engineered the device's USB protocol and rebuilt the editor around it.
 
-> **Companion project:** the original MIDI/DIN editor lives at
-> [famc-liquid-router-a16-editor](https://github.com/sungle-spec/famc-liquid-router-a16-editor).
-> This repo is the USB-direct variant and the home of the USB reverse-engineering work.
+> **Lineage:** this project grew out of an earlier MIDI/DIN editor
+> (`famc-liquid-router-a16-editor`, a private archive). This repo is the USB-direct
+> editor and the home of the USB reverse-engineering work.
 
+> 🚀 **Want it running now? [Getting Started](GETTING_STARTED.md)** — clone → `./run.sh` →
+> editing in your browser in two minutes (works offline, no hardware needed).
+>
 > 📖 **New here? Read the [User Guide](USER_GUIDE.md)** — concepts, first-time USB setup, a UI
 > tour, worked rig examples and troubleshooting, starting from zero.
 
@@ -48,26 +51,28 @@ the USB serial link after the handshake.
    DIN dump of this device (`scripts/ARTIFACTS/lr_din_phase1.syx`) with live preset state
    overlaid. Full protocol + field map in **[USB_DIRECT_MAC.md](USB_DIRECT_MAC.md)**.
 
-## One-time device setup (EEPROM PID)
+## One-time device setup (macOS: EEPROM PID)
 
-The Router must be at the standard FTDI PID so macOS's built-in driver claims it:
+On macOS the Router must be at the standard FTDI PID so the built-in driver claims it.
+The guided, idempotent wizard does the change with auto-backup + read-back verification
+and a revert path (dry-run by default — nothing is written without `--write`):
 
 ```bash
 brew install libusb
-python3 -m pip install pyftdi pyusb
+.venv/bin/pip install pyftdi pyusb
+python scripts/eeprom_setup.py status            # show current PID
+python scripts/eeprom_setup.py setup --write     # back up + verify, then write 0x6015
+python scripts/eeprom_setup.py revert --from scripts/ARTIFACTS/<your-backup>.bin --write
 ```
-```python
-from pyftdi.ftdi import Ftdi
-from pyftdi.eeprom import FtdiEeprom
-for pid in range(0x87C0, 0x87C7):
-    try: Ftdi.add_custom_product(0x0403, pid)
-    except ValueError: pass
-e = FtdiEeprom(); e.open('ftdi://0x0403:0x87c1/1')      # Router
-open('scripts/ARTIFACTS/eeprom_backup_87c1.bin','wb').write(bytes(e.data))  # BACK UP
-e.set_property('product_id', 0x6015); e.commit(dry_run=False); e.close()
-```
-Unplug/replug the USB-B cable → the Router appears as `/dev/cu.usbserial-LRXMUURQ`.
-(Backups are committed under `scripts/ARTIFACTS/`. To revert, write `0x87C1` back.)
+
+Unplug/replug the USB-B cable → the Router appears as `/dev/cu.usbserial-XXXXXXXX`
+(the suffix is your unit's FTDI serial number). You only ever do this once; the raw
+`pyftdi` route and full background are in [USB_DIRECT_MAC.md](USB_DIRECT_MAC.md).
+
+**Windows** users skip the EEPROM step: install the **FAMC drivers packaged with the
+original FAMC editor** first — they bind the Router as a COM port and the editor finds
+it by FTDI vendor ID. **Linux** needs the `dialout` group; see
+[Getting Started §3](GETTING_STARTED.md#3-connect-your-router) for both.
 
 ## Run the editor
 
@@ -96,17 +101,6 @@ change it. The full MIDI command chart is in the
 complete worked rig (guitar in, 14 MIDI-switchable pedal loops, one output) is in
 **[docs/RIG_SETUP.md](docs/RIG_SETUP.md)**.
 
-### EEPROM setup helper
-
-Instead of the raw snippet above, a guided, idempotent wizard does the PID change with
-auto-backup + read-back verification and a revert path (dry-run by default):
-
-```bash
-python scripts/eeprom_setup.py status            # show current PID
-python scripts/eeprom_setup.py setup --write     # back up + verify, then write 0x6015
-python scripts/eeprom_setup.py revert --from scripts/ARTIFACTS/eeprom_backup_87c1.bin --write
-```
-
 ## Security & offline
 
 The editor is an **unauthenticated local tool that writes to your hardware**, so it binds
@@ -126,6 +120,7 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
 | Path | What |
 |---|---|
 | `app.py` | the USB Direct editor (Flask, port 5005, self-contained) |
+| `GETTING_STARTED.md` | **start here** — launch the editor + connect your Router, per OS |
 | `USER_GUIDE.md` | **comprehensive illustrated user manual** — concepts, setup, UI tour, worked examples with screenshots, troubleshooting, MIDI chart |
 | `docs/img/` + `scripts/gen_screenshots.py` | the guide's screenshots and the script that regenerates them from the live UI |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
