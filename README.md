@@ -8,6 +8,8 @@ Apple Developer account.
 FAMC went out of business and never released a working editor for modern macOS. This
 project reverse-engineered the device's USB protocol and rebuilt the editor around it.
 
+[![Buy Me a Coffee](https://img.shields.io/badge/☕-Buy%20me%20a%20coffee-ffdd00)](https://buymeacoffee.com/sungle.spec)
+
 > **Lineage:** this project grew out of an earlier MIDI/DIN editor
 > (`famc-liquid-router-a16-editor`, a private archive). This repo is the USB-direct
 > editor and the home of the USB reverse-engineering work.
@@ -149,3 +151,8 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
   see [LICENSE](LICENSE) for the full disclaimer and the third-party-artifact note (FAMC firmware
   and the captured reference dumps are reference-only, not for redistribution in a paid product).
 - Tested on macOS Tahoe (Apple Silicon), Router firmware v1.89.
+
+---
+
+Free, open source, and it'll stay that way. If this saved your rig, [☕ buy me a coffee](https://buymeacoffee.com/sungle.spec) —
+it funds testing on hardware I don't own and reverse-engineering the next piece of orphaned gear.
