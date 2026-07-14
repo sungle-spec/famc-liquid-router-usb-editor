@@ -727,7 +727,7 @@ The EEPROM PID change from setup is reversible and backed up under `scripts/ARTI
 
 **Connect does nothing / "No `/dev/cu.usbserial` device."** The Router isn't enumerated as a
 serial port. Check the USB-B cable is seated, the device is powered on, and that you did the
-[one-time EEPROM PID change](#step-1--one-time-eeprom-pid-change) (the device must be at FTDI
+[one-time EEPROM PID change](#step-1--one-time-eeprom-pid-change-macos) (the device must be at FTDI
 PID `0x6015`). Unplug/replug the cable and retry.
 
 **Connect returns nothing / 0 bytes.** The device only answers the USB handshake from its
