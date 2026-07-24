@@ -1711,6 +1711,7 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   <div class="tbt" onclick="showPanel('settings')"><div class="ic">⚙</div>Settings</div>
   <div class="tsep"></div>
   <div class="tbt grn" onclick="sendPreset()" title="Write the current preset to the device"><div class="ic">⬆</div>Send to LR</div>
+  <div class="tbt grn" onclick="pushConfig()" title="Write every staged (●) preset to the device — the offline-edit push path"><div class="ic">⇈</div>Push Config</div>
   <div class="tsep"></div>
   <div class="tbt red" onclick="restoreAll()" title="DESTRUCTIVE: rewrite every preset on the device from the reference"><div class="ic">🔄</div>Sync All</div>
   <div class="tbt grn" onclick="connectUSB()" title="Read the device over USB"><div class="ic">🔌</div>Connect</div>
@@ -1979,9 +1980,12 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
     <p style="color:#666;font-size:10px;margin-bottom:8px">
       Connect already pulls the live device. Optionally load a saved <b>.syx</b> backup to
       view it, or rewrite every preset on the device from the loaded reference.
+      <br><b>Edit offline?</b> Use 💾 Save / 📂 Open (JSON) to keep your work, then
+      <b>⇈ Push Config</b> to write the staged (●) presets to the Router.
     </p>
     <div class="fg">
       <button class="btn g" onclick="document.getElementById('fi-syx').click()">📂 Load .syx…</button>
+      <button class="btn g" onclick="pushConfig()">⇈ Push Config to LR</button>
       <button class="btn r" onclick="restoreAll()">⬆ Sync All to LR</button>
       <button class="btn"   onclick="clearDump()">🗑 Clear</button>
     </div>
@@ -2193,7 +2197,6 @@ let midiOK = false;
 let names  = {preset:Array.from({length:256},(_,i)=>'Preset '+(i+1)),
               chan:['GTR IN',...Array.from({length:15},(_,i)=>'Return '+(i+2))],
               out:Array.from({length:16},(_,i)=>'Send '+(i+1))};
-let jsonCache = [];   // loaded from JSON file: [{connections,gains},...]
 
 // Per-preset fields (loaded from /api/preset/<idx>)
 let pstate = {
@@ -2214,6 +2217,10 @@ let pristineCache = {};
 
 function snapEqual(a, b){
   return !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
+}
+
+function emptyLoopGroup(){
+  return Array.from({length:16},()=>({loop:0,init:'on'}));
 }
 
 function snapshotCurrent(){
@@ -2544,10 +2551,7 @@ async function loadPreset(){
   }
 
   const d=await fetch('/api/preset/'+preset).then(r=>r.json());
-  let c=d.connections||[];
-  // Fall back to JSON cache if no SysEx data
-  if(!c.length && jsonCache[preset] && jsonCache[preset].connections)
-    c=jsonCache[preset].connections;
+  const c=d.connections||[];
   conns=c.map(c2=>({in_ch:c2[0],out_ch:c2[1],color:COLORS[(c2[0]-1)%COLORS.length]}));
 
   // Populate preset-properties state
@@ -3262,39 +3266,180 @@ async function sendPreset(){
   refreshLog();
 }
 
+// Write every staged (dirty) preset to the device. Unlike Sync All — which re-sends
+// the reference captured from the device at Connect — this pushes the EDITOR's staged
+// state, so it's the "edit offline, then push" path. Each preset goes through the same
+// surgical /api/write_preset as Send to LR, so only changed fields are transmitted and
+// presets that already match are skipped server-side (noop).
+async function pushConfig(){
+  if(!midiOK){uiToast('Connect to the Router first — click Connect.','err');return;}
+  // Fold the on-screen preset in, so a just-made edit isn't left behind.
+  const cur = snapshotCurrent();
+  if(!(pristineCache[preset] && snapEqual(cur, pristineCache[preset]))) dirtyCache[preset]=cur;
+
+  const idxs = Object.keys(dirtyCache).map(Number).sort((a,b)=>a-b);
+  if(!idxs.length){uiToast('No staged edits to push — open a config or make an edit first.','err');return;}
+  if(!(await uiConfirm(`Push ${idxs.length} staged preset(s) to the Router? `
+      +`Only fields that differ from the device are written — but this does overwrite `
+      +`those presets on the hardware.`,
+      {title:'Push Config to LR', okText:`Push ${idxs.length}`, danger:true}))) return;
+
+  let written=0, noop=0, failed=0; const errs=[];
+  for(const i of idxs){
+    const s=dirtyCache[i], ps=s.pstate;
+    const body={preset_idx:i, connections:s.conns.map(c=>[c.in_ch,c.out_ch]),
+      name_full:ps.name_full, name_nick:ps.name_nick, mode:ps.mode, trim:ps.trim,
+      gains:ps.gains, amps:ps.amps, loop_g1:ps.loop_g1, loop_g2:ps.loop_g2};
+    let r;
+    try{
+      r=await fetch('/api/write_preset',{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(x=>x.json());
+    }catch(e){ r={ok:false,error:e.message}; }
+    if(r && r.ok){
+      if(r.noop) noop++; else written++;
+      pristineCache[i]=JSON.parse(JSON.stringify(s));
+      delete dirtyCache[i];
+    } else {
+      failed++;
+      if(errs.length<3) errs.push(`#${i+1}: ${(r&&r.error)||'unknown'}`);
+    }
+    const done=written+noop+failed;
+    showBanner(`⏳ Pushing config — ${done} / ${idxs.length} (${written} written, `
+               +`${noop} unchanged${failed?`, ${failed} failed`:''})…`, '#ffcc00');
+  }
+  buildTabs(); await loadPreset();
+  if(failed){
+    showBanner(`✗ Push finished with errors — ${written} written, ${noop} unchanged, `
+               +`${failed} failed. ${errs.join('; ')}`, '#cc4444', 12000);
+    uiToast(`${failed} preset(s) failed to write — check the Log tab`,'err');
+  } else {
+    showBanner(`✓ Push complete — ${written} preset(s) written to the device`
+               +`${noop?`, ${noop} already matched`:''}.`, '#44cc44', 8000);
+    msg(`✓ Pushed ${written} preset(s)`,'#44cc44',4000);
+  }
+  refreshLog();
+}
+
 // ── JSON save/load ────────────────────────────────────────────────────────────
 function openJSON(){document.getElementById('fi-json').click();}
 
-async function onJSONFile(input){
-  const file=input.files[0]; if(!file) return;
-  try{
-    const text=await file.text();
-    const snap=JSON.parse(text);
-    if(!snap.presets){uiToast('Invalid config file','err');return;}
+// Build an editor snapshot ({conns,pstate}) from an /api/preset payload.
+function snapFromServer(d){
+  return {
+    conns:(d.connections||[]).map(c=>({in_ch:c[0],out_ch:c[1],
+                                       color:COLORS[(c[0]-1)%COLORS.length]})),
+    pstate:{
+      name_full:d.name_full||'', name_nick:d.name_nick||'', mode:d.mode||'loop',
+      trim: (d.trim  && d.trim.length===16)  ? d.trim.slice()  : Array(16).fill(0),
+      gains:(d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(112),
+      amps: (d.amps  && d.amps.length===4)   ? d.amps.slice()  : Array(4).fill(0),
+      loop_g1:(d.loop_g1 && d.loop_g1.length===16) ? d.loop_g1.map(s=>({...s})) : emptyLoopGroup(),
+      loop_g2:(d.loop_g2 && d.loop_g2.length===16) ? d.loop_g2.map(s=>({...s})) : emptyLoopGroup(),
+      loaded:!!d.loaded
+    }
+  };
+}
+
+// Stage a parsed config over the device: every preset whose contents differ becomes a
+// pending edit (yellow ●), ready for "Push Config". Fields absent from a file fall back
+// to the device's current values, so a partial file only stages what it carries.
+// Returns {staged, legacy}.
+//
+// LEGACY (pre-v11) FILES ARE NAME-ONLY. Older builds' Save read the *server's* copy of
+// the device instead of the editor's staged edits, so an offline save wrote 256 presets
+// of `connections: []` and a hardcoded `gains: 112` — placeholders, not real data, and
+// indistinguishable from a deliberate "no routing / these gains". Honouring them would
+// silently wipe the device's routing and rewrite every gain. Names are the one field
+// those files captured truthfully (they come from the editor's own name store), so for
+// v10 that's all we stage.
+async function applyConfigSnapshot(snap){
+    const legacy = (snap.version !== 'v11');
     if(snap.names){
       names=snap.names;
       await fetch('/api/names',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(names)});
     }
-    jsonCache=snap.presets;
+    let staged=0;
+    for(const p of snap.presets){
+      const i=p.index;
+      if(typeof i!=='number' || i<0 || i>255) continue;
+      const d=await fetch('/api/preset/'+i).then(r=>r.json());
+      const base=snapFromServer(d);
+      const want=JSON.parse(JSON.stringify(base));
+      if(typeof p.name==='string')       want.pstate.name_full=p.name;
+      if(!legacy){
+        if(Array.isArray(p.connections))
+          want.conns=p.connections.map(c=>({in_ch:c[0],out_ch:c[1],
+                                            color:COLORS[(c[0]-1)%COLORS.length]}));
+        if(typeof p.name_nick==='string')  want.pstate.name_nick=p.name_nick;
+        if(typeof p.mode==='string')       want.pstate.mode=p.mode;
+        if(Array.isArray(p.gains) && p.gains.length===16) want.pstate.gains=p.gains.slice();
+        if(Array.isArray(p.trim)  && p.trim.length===16)  want.pstate.trim=p.trim.slice();
+        if(Array.isArray(p.amps)  && p.amps.length===4)   want.pstate.amps=p.amps.slice();
+        if(Array.isArray(p.loop_g1) && p.loop_g1.length===16) want.pstate.loop_g1=p.loop_g1.map(s=>({...s}));
+        if(Array.isArray(p.loop_g2) && p.loop_g2.length===16) want.pstate.loop_g2=p.loop_g2.map(s=>({...s}));
+      }
+      pristineCache[i]=base;
+      if(snapEqual(want,base)){ delete dirtyCache[i]; }
+      else { dirtyCache[i]=want; staged++; }
+      if(i % 32 === 0) showBanner(`⏳ Loading config — ${i} / 256…`, '#ffcc00');
+    }
     buildTabs(); buildNameInputs();
     await loadPreset();
     showPanel('routes');
+    return {staged, legacy};
+}
+
+async function onJSONFile(input){
+  const file=input.files[0]; if(!file) return;
+  try{
+    const snap=JSON.parse(await file.text());
+    if(!snap.presets){uiToast('Invalid config file','err');return;}
+    const {staged, legacy}=await applyConfigSnapshot(snap);
+    const note = legacy ? ' (older format — preset NAMES only; its routing/gains are '
+                        + 'placeholders and were ignored)' : '';
+    if(staged) showBanner(`✓ Loaded ${file.name} — ${staged} preset(s) staged${note}. `
+                          +`Review, then ⇈ Push Config to write them to the device.`, '#ffcc00', 12000);
+    else       showBanner(`✓ Loaded ${file.name} — already matches the device, nothing staged${note}.`,
+                          '#44cc44', 6000);
     msg('✓ Loaded '+file.name,'#44cc44',3000);
   }catch(e){uiToast('Failed: '+e.message,'err');}
   input.value='';
 }
 
 async function saveJSON(){
-  const snap={version:'v10',saved:new Date().toISOString(),names,presets:[]};
+  // Export the EDITOR's state, not the device's: staged (unsent) edits win over the
+  // server's copy for every preset. Offline — where Send can't reach a router — the
+  // server holds nothing, so reading it alone would silently save an empty config.
+  const staged = Object.assign({}, dirtyCache);
+  const cur = snapshotCurrent();          // the preset on screen may not be in dirtyCache yet
+  if(!(pristineCache[preset] && snapEqual(cur, pristineCache[preset]))) staged[preset] = cur;
+
+  const snap={version:'v11',saved:new Date().toISOString(),names,presets:[]};
   for(let i=0;i<256;i++){
     const d=await fetch('/api/preset/'+i).then(r=>r.json());
-    snap.presets.push({index:i,name:names.preset[i]||'P'+(i+1),
-      connections:d.connections||[],gains:d.gains||Array(16).fill(112)});
+    const s  = staged[i];
+    const ps = s ? s.pstate : null;
+    snap.presets.push({
+      index:i,
+      name:        ps ? ps.name_full : (names.preset[i] || d.name_full || 'P'+(i+1)),
+      name_nick:   ps ? ps.name_nick : (d.name_nick || ''),
+      mode:        ps ? ps.mode      : (d.mode || 'loop'),
+      connections: s  ? s.conns.map(c=>[c.in_ch,c.out_ch]) : (d.connections || []),
+      gains:       ps ? ps.gains : (d.gains || Array(16).fill(112)),
+      trim:        ps ? ps.trim  : (d.trim  || Array(16).fill(0)),
+      amps:        ps ? ps.amps  : (d.amps  || Array(4).fill(0)),
+      loop_g1:     ps ? ps.loop_g1 : (d.loop_g1 || emptyLoopGroup()),
+      loop_g2:     ps ? ps.loop_g2 : (d.loop_g2 || emptyLoopGroup()),
+      staged:      !!s
+    });
+    if(i % 32 === 0) showBanner(`⏳ Saving config — ${i} / 256…`, '#ffcc00');
   }
   const blob=new Blob([JSON.stringify(snap,null,2)],{type:'application/json'});
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');a.href=url;a.download='lr_a16_config.json';a.click();
   URL.revokeObjectURL(url);
+  const n = Object.keys(staged).length;
+  showBanner(`✓ Saved lr_a16_config.json — ${n} preset(s) with staged edits`, '#44cc44', 5000);
   msg('✓ Saved lr_a16_config.json','#44cc44',3000);
 }
 

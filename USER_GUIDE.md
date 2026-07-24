@@ -698,9 +698,31 @@ keep a file backup before a big session. Use **Backup & Restore → Load .syx…
 saved backup; the bundled reference (`scripts/ARTIFACTS/lr_din_phase1.syx`) is the editor's
 write base and a known-good snapshot of this device.
 
-**Save editor state as JSON.** The toolbar's **💾 Save** exports your current in-memory edits
-to a JSON file. This is *not* a device dump — it's just what's in the editor, handy for
-versioning your work-in-progress. **📂 Open** loads it back.
+**Save editor state as JSON.** The toolbar's **💾 Save** exports the editor's current state —
+including edits you haven't sent to the device — to a JSON file. This is *not* a device dump;
+it's what's in the editor, handy for versioning your work-in-progress. **📂 Open** loads it back.
+
+**Edit offline, then push.** You don't need the Router connected to work. Open the editor, make
+your changes, and **💾 Save** them; the file captures every preset field (name, routing, mode,
+trims, gains, amp switches, both loop groups). Later, with the Router plugged in:
+
+1. **Connect** — so the editor knows the device's current state.
+2. **📂 Open** your config — every preset that differs from the device is *staged*, shown with a
+   yellow ● in the preset rail. Nothing has been written yet; click through and review.
+3. **⇈ Push Config** — writes only the staged presets, and within them only the fields that
+   actually differ. Presets already matching the device are skipped.
+
+> **Older config files (saved before this feature) are treated as preset-names-only.** A bug in
+> earlier builds meant Save read the *device's* copy rather than your unsent edits, so an offline
+> save wrote out empty routing and placeholder gains. Those values are indistinguishable from a
+> deliberate "no routes / these gains", so loading such a file stages only its preset names and
+> leaves your routing, gains, modes and loop groups on the device untouched. Re-save once with
+> this version to get a full-fidelity file.
+
+**⇈ Push Config vs 🔄 Sync All.** Push Config writes *your staged editor state* to the device —
+it's the offline-edit path. Sync All goes the other way round: it rewrites the device from the
+reference captured at Connect, discarding drift. Push Config is surgical and reviewable; Sync All
+is a destructive baseline restore.
 
 **Reset Preset.** The **⟲ Reset Preset** toolbar button stages the current preset back to
 factory defaults (name `Preset #NNN`, Loop mode, no routes, trims 0, gains 127, no amp

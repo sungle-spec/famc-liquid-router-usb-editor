@@ -89,6 +89,12 @@ editor fills with your live presets. Edit a preset's name, routing, mode, trims,
 amp switches and click **Send to LR** to write it back over USB. If a connect returns
 nothing, press **[sel]** on the device to return to its normal preset screen and retry.
 
+**Edit offline, push later.** The Router doesn't need to be attached to work: edit, **💾 Save**
+your config to JSON, and later — with the device connected — **📂 Open** it. Every preset that
+differs from the device is staged (yellow ●) for review, and **⇈ Push Config** writes just those,
+just the changed fields. (That's the opposite direction from **Sync All**, which rewrites the
+device *from* the reference captured at Connect.)
+
 The 256 presets list down a **vertical rail** on the left with a **type-to-filter** box (number /
 name / nick) and **keyboard shortcuts** (↑/↓ or `[`/`]` to step presets, `/` to search, ⌘/Ctrl+S
 to save JSON, ⌘/Ctrl+Enter to Send). **Reset Preset** stages the current preset back to factory
