@@ -92,8 +92,8 @@ nothing, press **[sel]** on the device to return to its normal preset screen and
 **Edit offline, push later.** The Router doesn't need to be attached to work: edit, **💾 Save**
 your config to JSON, and later — with the device connected — **📂 Open** it. Every preset that
 differs from the device is staged (yellow ●) for review, and **⇈ Push Config** writes just those,
-just the changed fields. (That's the opposite direction from **Sync All**, which rewrites the
-device *from* the reference captured at Connect.)
+just the changed fields. (Distinct from **🔄 Restore .syx**, which writes a whole loaded `.syx`
+backup over every record on the device — and stays disabled until you load one.)
 
 The 256 presets list down a **vertical rail** on the left with a **type-to-filter** box (number /
 name / nick) and **keyboard shortcuts** (↑/↓ or `[`/`]` to step presets, `/` to search, ⌘/Ctrl+S
@@ -146,8 +146,10 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
 
 - **Writes** are *surgical* — only the fields you actually changed go to the preset you
   Send (the packet's header carries the target index). Start from a scratch preset if
-  experimenting; full DIN + v6 backups live in `scripts/ARTIFACTS/`. **Sync All to LR** is
-  destructive — it rewrites every preset.
+  experimenting; full DIN + v6 backups live in `scripts/ARTIFACTS/`. **Restore .syx to LR** is
+  destructive — it writes a loaded backup over every record, so it's disabled until you
+  explicitly load one (a plain Connect leaves the *bundled* write-base loaded, which is not
+  your device's state).
 - Global ties and loop *definitions* are read **live** from the device (get-commands
   `0x08` and `0x0B`, separate from the v6 preset stream) and write back through the same
   packet path — both round-trip-verified on hardware.

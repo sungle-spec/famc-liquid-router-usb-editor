@@ -246,13 +246,16 @@ Left to right:
 - **⚙ Settings** — jump to the Settings panel.
 - **⬆ Send to LR** — write the current preset (name / mode / loops / routing / trims / gains /
   amps) to the device. Surgical: only the fields you changed are sent.
-- **🔄 Sync All** — rewrite *every* record on the device from the connected reference
-  (destructive — see [Section 10](#10-backup-restore-reset-safety)).
+- **⇈ Push Config** — write *every staged (●) preset* to the device, still surgically. This is
+  the offline-edit path (see [Section 10](#10-backup-restore-reset-safety)).
+- **🔄 Restore .syx** — write a **loaded `.syx` backup** over every record on the device
+  (destructive — see [Section 10](#10-backup-restore-reset-safety)). Greyed out until you
+  load a backup, because Connect alone loads the bundled write-base, not your device's state.
 - **🔌 Connect** — connect/re-read the device over USB.
 
-Colour language: **green buttons talk to the device constructively** (Connect, Send),
-**red buttons destroy or overwrite something** (Clear, Reset, Sync All) — pause before
-clicking red.
+Colour language: **green buttons talk to the device constructively** (Connect, Send, Push
+Config), **red buttons destroy or overwrite something** (Clear, Reset, Restore .syx) — pause
+before clicking red.
 
 ### The LCD preset display
 
@@ -682,8 +685,9 @@ Also in Settings:
 - **Global Names** — names for the 16 Return channels, 16 Send channels, and 256 preset
   slots. Cosmetic labels used around the editor.
 - **USB Direct Connection** — Connect / re-read the device, and the current USB status.
-- **Backup & Restore** — load a saved `.syx` to view it, Sync All to the device, or Clear the
-  loaded data. See the next section.
+- **Backup & Restore** — load a saved `.syx` to view it, Push Config to write staged edits,
+  Restore .syx to write a loaded backup to the device, or Clear the loaded data. See the next
+  section.
 
 ---
 
@@ -719,10 +723,10 @@ trims, gains, amp switches, both loop groups). Later, with the Router plugged in
 > leaves your routing, gains, modes and loop groups on the device untouched. Re-save once with
 > this version to get a full-fidelity file.
 
-**⇈ Push Config vs 🔄 Sync All.** Push Config writes *your staged editor state* to the device —
-it's the offline-edit path. Sync All goes the other way round: it rewrites the device from the
-reference captured at Connect, discarding drift. Push Config is surgical and reviewable; Sync All
-is a destructive baseline restore.
+**⇈ Push Config vs 🔄 Restore .syx.** Push Config writes *your staged editor state* — surgical,
+reviewable, and only the presets you changed. Restore .syx is the blunt instrument: it writes a
+whole `.syx` backup over every record on the device. Use Push Config for everyday work and
+Restore only when you genuinely want a backup put back wholesale.
 
 **Reset Preset.** The **⟲ Reset Preset** toolbar button stages the current preset back to
 factory defaults (name `Preset #NNN`, Loop mode, no routes, trims 0, gains 127, no amp
@@ -736,10 +740,16 @@ preset's edits.
 **Writes are surgical.** A normal **Send to LR** transmits only the fields you changed on the
 target preset; the device acknowledges each write.
 
-**Sync All is destructive.** **🔄 Sync All** rewrites *every* record on the device from the
-connected reference — it reverts any preset that has drifted from that reference. Only use it
-right after Connect (so the reference is fresh) when you deliberately want the device to match
-a known-good baseline. It cannot be cancelled partway.
+**Restore .syx is destructive.** **🔄 Restore .syx** writes *every* record from a loaded `.syx`
+backup to the device — all 256 presets, the loop definitions and the wiring ties. Anything on the
+Router that isn't in that backup is lost, and it cannot be cancelled partway.
+
+It stays greyed out until you **Load .syx…**, and the server refuses the write otherwise. That
+guard matters: Connect loads the *bundled write-base reference* (`scripts/ARTIFACTS/
+lr_din_phase1.syx`) as its packet source and overlays your live device on top only for display.
+Restoring straight after a Connect would therefore have written that bundled snapshot to your
+device — reverting everything you'd since changed — which is exactly the footgun this prevents.
+(Earlier versions exposed this as "Sync All" with no such guard.)
 
 The EEPROM PID change from setup is reversible and backed up under `scripts/ARTIFACTS/`.
 
@@ -775,9 +785,14 @@ If a *different* app owns the port, free it
 **Live ⇄ Capture-time toggle: "Live device" is greyed out.** You haven't connected yet, so
 there's no live read — only the capture-time reference is available. Click Connect.
 
-**Sync All reverted a preset I'd changed on the device.** Expected — Sync All rewrites every
-record from the reference. Connect first (to refresh the reference from the live device) if
-you want to keep current device state, or just avoid Sync All and use per-preset Send.
+**🔄 Restore .syx is greyed out.** By design — it needs a backup to restore *from*. Use
+**Load .syx…** first. Connecting alone doesn't arm it, because the packets Connect loads are
+the bundled write-base reference, not a read of your device; restoring those would revert the
+Router to that snapshot.
+
+**Restore .syx reverted presets I'd changed on the device.** Expected — it writes every record
+from the loaded backup, overwriting anything newer. To keep your current device state, push
+per-preset with **Send to LR** or **⇈ Push Config** instead of restoring a backup.
 
 **The device ignores my MIDI foot controller.** Check three things: the controller transmits
 on the router's **MIDI channel** (Settings → Global Device Settings), the front-panel Global

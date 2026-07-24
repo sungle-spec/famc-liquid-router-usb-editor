@@ -471,6 +471,11 @@ def parse_msg(data):
 dump_msgs = []
 dump_map  = {}          # preset_index → msg  (type 0x0A only)
 dump_raw  = b''         # full loaded file bytes (used for loop-def access)
+# Where dump_msgs came from. Connect loads the BUNDLED reference .syx as the write-base,
+# so dump_msgs is a snapshot of that file, NOT a read of the attached device — re-sending
+# it would revert the device to the reference. Restore is therefore only offered when the
+# user explicitly loaded their own .syx (see api_load_bytes / api_restore_all).
+_restore_src = None     # None = not restorable, else the loaded backup's filename
 loopdefs  = []          # list of 30 loop-def dicts (from decode_loopdef)
 # Loop-def / tie source toggle (set at connect; see usb_load / apply_aux_source).
 _din_pristine = b''     # dump_raw BEFORE the live aux overlay (= capture-time reference)
@@ -761,7 +766,11 @@ def usb_load():
     loop-defs, cmd 0x0B the live global ties (see usb_pull_aux). dump_raw stays
     the write-base; sendPreset()/write_loopdef re-send every field, so live state
     + edits always win and the base only supplies headers + un-decoded regions."""
-    # 1) DIN reference -> dump_raw / dump_msgs / dump_map(with 'raw') / loopdefs
+    # 1) DIN reference -> dump_raw / dump_msgs / dump_map(with 'raw') / loopdefs.
+    #    This is the bundled write-base, not a read of the attached device, so it must
+    #    NOT be offered as a restore source (see _restore_src).
+    global _restore_src
+    _restore_src = None
     try:
         load_bytes(open(DIN_REFERENCE, 'rb').read())
     except Exception as e:
@@ -892,6 +901,7 @@ def conn_state():
             'presets': len(dump_map),
             'source': aux_source,
             'loaded': bool(dump_map),
+            'restore_src': _restore_src,
             'version': APP_VERSION}
 
 def emit_conn_state():
@@ -941,8 +951,13 @@ def api_connect():
 @app.route('/api/load_bytes',methods=['POST'])
 @require_local_csrf
 def api_load_bytes():
+    global _restore_src
     try:
         d=request.json; n=load_bytes(bytes(d['bytes']))
+        # An explicitly loaded backup IS a valid restore source (unlike the bundled
+        # reference Connect loads as its write-base).
+        _restore_src = d.get('filename') or 'loaded .syx'
+        emit_conn_state()
         return jsonify({'ok':True,'count':n,'presets':len(dump_map)})
     except Exception as e: log('error',str(e)); return jsonify({'ok':False,'error':str(e)})
 
@@ -1010,7 +1025,7 @@ def api_write_preset():
         # values: apply the same edits to the existing v6 entry and store the new
         # base packet. (Replacing with parse_msg(pkt) would change the gains
         # representation and break the next surgical diff.) dump_msgs stays
-        # immutable — it's what Sync All re-sends.
+        # immutable — it's the write-base / .syx-restore packet set.
         for k, v in updates.items():
             m[k] = v
         m['raw'] = pkt
@@ -1132,6 +1147,14 @@ def api_write_loopdef():
 def api_restore_all():
     global dump_map
     if not dump_msgs: return jsonify({'ok':False,'error':'Nothing loaded'})
+    # Guard: after a plain Connect, dump_msgs holds the BUNDLED reference dump, so
+    # restoring would silently revert the device to that snapshot (wiping whatever the
+    # user has since written). Only a .syx the user deliberately loaded is restorable.
+    if not _restore_src:
+        return jsonify({'ok':False,'error':
+            'No backup loaded. Restore writes a .syx backup to the device — '
+            'use "Load .syx…" to choose one first. (Connect alone only loads the '
+            'bundled write-base reference, which is not your device\'s state.)'})
     if not usb_find_port():
         return jsonify({'ok':False,'error':'Router not found on USB. Plug it in and click Connect.'})
     total = len(dump_msgs)
@@ -1163,9 +1186,10 @@ def api_restore_all():
 @app.route('/api/clear',methods=['POST'])
 @require_local_csrf
 def api_clear():
-    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source,_connected
+    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source,_connected,_restore_src
     dump_msgs=[]; dump_map={}
     _din_pristine=b''; _live_aux=None; aux_source='live'; _connected=False
+    _restore_src=None
     emit_conn_state()
     return jsonify({'ok':True})
 
@@ -1713,7 +1737,7 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   <div class="tbt grn" onclick="sendPreset()" title="Write the current preset to the device"><div class="ic">⬆</div>Send to LR</div>
   <div class="tbt grn" onclick="pushConfig()" title="Write every staged (●) preset to the device — the offline-edit push path"><div class="ic">⇈</div>Push Config</div>
   <div class="tsep"></div>
-  <div class="tbt red" onclick="restoreAll()" title="DESTRUCTIVE: rewrite every preset on the device from the reference"><div class="ic">🔄</div>Sync All</div>
+  <div class="tbt red" id="tb-restore" onclick="restoreAll()" title="DESTRUCTIVE: write a loaded .syx backup over every record on the device (load a backup first)"><div class="ic">🔄</div>Restore .syx</div>
   <div class="tbt grn" onclick="connectUSB()" title="Read the device over USB"><div class="ic">🔌</div>Connect</div>
   <!-- Hidden file inputs -->
   <input type="file" id="fi-json" accept=".json" style="display:none" onchange="onJSONFile(this)">
@@ -1978,15 +2002,16 @@ textarea{width:100%;background:#050505;border:1px solid #000;color:var(--blu);
   <div class="card">
     <div class="ct">Backup &amp; Restore</div>
     <p style="color:#666;font-size:10px;margin-bottom:8px">
-      Connect already pulls the live device. Optionally load a saved <b>.syx</b> backup to
-      view it, or rewrite every preset on the device from the loaded reference.
+      Connect already pulls the live device. Load a saved <b>.syx</b> backup to view it —
+      and then, if you want it back on the hardware, <b>🔄 Restore .syx</b> writes every
+      record from that backup to the device.
       <br><b>Edit offline?</b> Use 💾 Save / 📂 Open (JSON) to keep your work, then
       <b>⇈ Push Config</b> to write the staged (●) presets to the Router.
     </p>
     <div class="fg">
       <button class="btn g" onclick="document.getElementById('fi-syx').click()">📂 Load .syx…</button>
       <button class="btn g" onclick="pushConfig()">⇈ Push Config to LR</button>
-      <button class="btn r" onclick="restoreAll()">⬆ Sync All to LR</button>
+      <button class="btn r" id="btn-restore" onclick="restoreAll()">🔄 Restore .syx to LR</button>
       <button class="btn"   onclick="clearDump()">🗑 Clear</button>
     </div>
     <div id="syx-status" style="font-size:10px;color:#666;margin-top:6px"></div>
@@ -2480,6 +2505,18 @@ function renderConnState(s){
     dump.textContent = s.loaded
       ? (s.presets + ' presets · ' + (s.source==='live' ? 'live' : 'capture-time'))
       : 'no dump loaded';
+  }
+  // Restore is only meaningful once a .syx backup has been explicitly loaded — after a
+  // plain Connect the loaded packets are the bundled write-base, not the device's state.
+  const armed = !!s.restore_src;
+  for(const id of ['tb-restore','btn-restore']){
+    const el=document.getElementById(id);
+    if(!el) continue;
+    el.style.opacity = armed ? '' : '.4';
+    el.style.cursor  = armed ? '' : 'not-allowed';
+    el.title = armed
+      ? `DESTRUCTIVE: write every record from "${s.restore_src}" to the device`
+      : 'Load a .syx backup first — this writes that backup over every record on the device';
   }
 }
 sock.on('conn_state', renderConnState);
@@ -3266,9 +3303,9 @@ async function sendPreset(){
   refreshLog();
 }
 
-// Write every staged (dirty) preset to the device. Unlike Sync All — which re-sends
-// the reference captured from the device at Connect — this pushes the EDITOR's staged
-// state, so it's the "edit offline, then push" path. Each preset goes through the same
+// Write every staged (dirty) preset to the device. Unlike Restore .syx — which writes a
+// whole loaded backup over everything — this pushes the EDITOR's staged state, so it's
+// the "edit offline, then push" path. Each preset goes through the same
 // surgical /api/write_preset as Send to LR, so only changed fields are transmitted and
 // presets that already match are skipped server-side (noop).
 async function pushConfig(){
@@ -3490,16 +3527,27 @@ async function onSYXFile(input){
   input.value=''; refreshLog();
 }
 
+// Write a user-loaded .syx backup over every record on the device. Deliberately NOT
+// available straight after Connect: at that point the server's packet set is the bundled
+// write-base reference, not a read of the attached device, so restoring it would revert
+// the device to that snapshot. The server enforces the same rule (see api_restore_all).
 async function restoreAll(){
   const s=await fetch('/api/summary').then(r=>r.json());
+  const st=await fetch('/api/state').then(r=>r.json());
+  if(!st.restore_src){
+    uiToast('Load a .syx backup first — Restore writes that backup to the device. '
+            +'(Connect alone loads the bundled write-base, not your device\'s state.)','err');
+    return;
+  }
   if(!s.total){uiToast('Load a .syx file first','err');return;}
   if(!midiOK){uiToast('Connect to the Router first — click Connect.','err');return;}
   // ~150ms/message × 440 messages ≈ 66 seconds. Warn the user.
   const seconds = Math.ceil(s.total * 0.15);
-  if(!(await uiConfirm(`Sync All rewrites EVERY record on the device (all ${s.total} messages) `
-    +`from the loaded reference. Any preset that has drifted from it will be reverted. `
-    +`Takes ~${seconds}s; progress shows in the header. Continue?`,
-    {title:'Destructive — rewrite everything', okText:`Rewrite all`, danger:true}))) return;
+  if(!(await uiConfirm(`Write EVERY record from "${st.restore_src}" (all ${s.total} messages) `
+    +`to the device? This overwrites all 256 presets, the loop definitions and the wiring `
+    +`ties — anything currently on the Router that isn't in that backup is lost. `
+    +`Takes ~${seconds}s; progress shows in the header.`,
+    {title:'Destructive — restore backup to device', okText:'Restore backup', danger:true}))) return;
   const r=await fetch('/api/restore_all',{method:'POST'}).then(r=>r.json());
   // The banner is updated via socketio events, but also show a summary alert.
   if(!r.ok) uiToast('Restore failed: '+(r.error||'unknown'),'err');
