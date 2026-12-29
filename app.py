@@ -954,6 +954,16 @@ def conn_state():
             'restore_src': _restore_src,
             'version': APP_VERSION}
 
+def write_refusal():
+    """Why an edit must not be sent to the device yet, or None if it may be.
+    Until Connect has read the device, the loaded data is the bundled reference
+    (it is there from launch), and every write packet is built on top of it."""
+    if not usb_find_port():
+        return 'Router not found on USB. Plug it in (at PID 0x6015) and click Connect.'
+    if not _connected:
+        return 'Connect to the Router first.'
+    return None
+
 def emit_conn_state():
     try: socketio.emit('conn_state', conn_state())
     except Exception: pass
@@ -1071,9 +1081,9 @@ def api_write_preset():
         return jsonify({'ok':False,
             'error':f'No write-base for preset {pidx+1}. Click Connect to load the device.'})
     pkt = splice_preset(m['raw'], updates)
-    if not usb_find_port():
-        return jsonify({'ok':False,
-            'error':'Router not found on USB. Plug it in (at PID 0x6015) and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     ok = tx(pkt)
     if ok:
         # Keep the working-state view in sync WITHOUT switching to DIN-decoded
@@ -1122,8 +1132,9 @@ def api_global_ties():
     # POST
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     ties = (request.json or {}).get('ties') or {}
     new_raw = bytearray(dump_raw)
     apply_global_ties(new_raw, ties)
@@ -1151,8 +1162,9 @@ def api_global_config():
     # POST
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     cfg = (request.json or {}).get('config') or {}
     new_raw = bytearray(dump_raw)
     try:
@@ -1176,8 +1188,9 @@ def api_write_loopdef():
     global dump_raw, loopdefs
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     d = request.json or {}
     idx = int(d.get('idx', -1))
     if not (0 <= idx < LOOPDEF_COUNT):

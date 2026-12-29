@@ -136,6 +136,7 @@ with `/dev/ttyUSB*` as fallback) and Windows (FTDI VID via `pyserial`). Tests:
 | `docs/img/` + `scripts/gen_screenshots.py` | the guide's screenshots and the script that regenerates them from the live UI |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
+| `docs/HARDWARE_CHECKLIST.md` | short manual check of the audit's USB changes on a real Router |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip and HTTP/security tests (`pytest`) |
 | `.github/workflows/test.yml` | CI: install deps and run `pytest` on Python 3.11 and 3.14 |

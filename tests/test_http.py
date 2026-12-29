@@ -62,3 +62,31 @@ def test_offline_reference_loads_without_arming_restore():
     assert state['source'] == 'reference'
     preset = app.dump_map[0]
     assert preset.get('raw')
+
+
+def test_edits_need_a_connected_router(monkeypatch):
+    """The reference is loaded from launch, so writes must wait for Connect."""
+    sent = []
+    monkeypatch.setattr(app, 'usb_find_port', lambda: '/dev/fake')
+    monkeypatch.setattr(app, 'tx', lambda data, **kw: sent.append(bytes(data)) or True)
+    monkeypatch.setattr(app, '_connected', False)
+    app.load_offline_reference()
+    c = _client()
+    headers = {'X-CSRF-Token': app.CSRF_TOKEN}
+    writes = [
+        ('/api/write_preset', {'preset_idx': 0, 'name_nick': 'CHANGED'}, 512),
+        ('/api/global_ties', {'ties': {'front_rear': True}}, 512),
+        ('/api/global_config', {'config': {'midi_channel': 5}}, 512),
+        ('/api/write_loopdef', {'idx': 0, 'nick_name': 'CHANGED'}, 132),
+    ]
+    for path, body, _ in writes:
+        r = c.post(path, json=body, headers=headers).get_json()
+        assert not r['ok'], path
+        assert 'Connect' in r['error'], path
+    assert sent == []
+
+    monkeypatch.setattr(app, '_connected', True)
+    for path, body, size in writes:
+        assert c.post(path, json=body, headers=headers).get_json()['ok'], path
+        assert len(sent.pop()) == size, path
+    app.load_offline_reference()
