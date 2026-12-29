@@ -82,6 +82,7 @@ it by FTDI vendor ID. **Linux** needs the `dialout` group; see
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python app.py           # serves on http://localhost:5005
+# or: ./run.sh
 ```
 
 Then in the browser: click **Connect** — the device switches to "Editor Mode" and the
@@ -116,12 +117,14 @@ The editor is an **unauthenticated local tool that writes to your hardware**, so
 restricted to the local origins, every state-changing request needs a per-session **CSRF token**
 + a local-origin check, and `/api/send_raw` is disabled unless you launch with `--debug`. The
 Socket.IO client is **vendored** (served from `/vendor/`), so the app works fully **offline** next
-to a rack. `app_patches`-style verification: `bash` the reviewer's `verify_security.sh`.
+to a rack. Verify the bind/CSRF guards with `bash docs/a16-review/verify_security.sh`
+while the editor is running.
 
 ## Cross-platform & packaging
 
-Port discovery covers macOS (`/dev/cu.usbserial-*`), Linux (`/dev/ttyUSB*`) and Windows (FTDI VID
-via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt && pytest tests/`.
+Port discovery covers macOS (`/dev/cu.usbserial-*`), Linux (FTDI VID via `pyserial`,
+with `/dev/ttyUSB*` as fallback) and Windows (FTDI VID via `pyserial`). Tests:
+`pip install -r requirements-dev.txt && pytest tests/`.
 
 ## Layout
 
@@ -133,8 +136,10 @@ via `pyserial`). Protocol round-trip tests: `pip install -r requirements-dev.txt
 | `docs/img/` + `scripts/gen_screenshots.py` | the guide's screenshots and the script that regenerates them from the live UI |
 | `USB_DIRECT_MAC.md` | full protocol spec + EEPROM trick + v6 field map |
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
+| `docs/HARDWARE_CHECKLIST.md` | short manual check of the audit's USB changes on a real Router |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
-| `tests/` | protocol round-trip unit tests (`pytest`) |
+| `tests/` | protocol round-trip and HTTP/security tests (`pytest`) |
+| `.github/workflows/test.yml` | CI: install deps and run `pytest` on Python 3.11 and 3.14 |
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |

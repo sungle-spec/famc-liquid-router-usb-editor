@@ -49,8 +49,8 @@ from flask import Flask, jsonify, request, render_template_string, abort, send_f
 APP_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 from flask_socketio import SocketIO
 
-# Application version — shown in /api/state and the startup log, and stamped into
-# the macOS bundle by packaging/famc_editor.spec (which parses this line).
+# Application version — shown in /api/state and the startup log. The desktop
+# packaging repo (famc-liquid-router-desktop) also parses this line.
 APP_VERSION = '1.0.0'
 
 # Server port, read ONCE here so the origin/CORS guards below and __main__ agree.
@@ -459,7 +459,7 @@ def parse_msg(data):
             'name_nick': decode_hilo_string(raw, NAME_NICK_OFF, NAME_NICK_LEN) if len(raw)>=NAME_NICK_OFF+NAME_NICK_LEN*2 else '',
             'trim':  decode_trims(raw)  if len(raw)>TRIM_OFF+TRIM_N*2 else [0]*16,
             'amps':  decode_amps(raw)   if len(raw)>AMP_OFF_OFF else [0]*4,
-            'gains': decode_gains(raw)  if len(raw)>GAIN_FILE_OFF+32 else [112]*16,
+            'gains': decode_gains(raw)  if len(raw)>GAIN_FILE_OFF+32 else [127]*16,
             'mode':  decode_mode(raw)   if len(raw)>MODE_OFF else 'loop',
             'loop_g1': decode_loop_group(raw, LOOP_G1_OFF)
                        if len(raw) >= LOOP_G1_OFF + LOOP_SLOTS_PER_GROUP*2 else None,
@@ -558,6 +558,8 @@ def _usb_open():
     ser.flush(); time.sleep(0.3); ser.reset_input_buffer()      # -> Editor Mode
     return ser
 
+USB_WRITE_ACK = bytes([0xF0, 0x09, 0xF7])
+
 def tx(data, ser=None, wait=0.4, require_ack=True):
     """Send one sysex packet to the device over USB and read its ACK.
     If `ser` is given (an already-handshaked port, e.g. from restore-all) it's
@@ -566,14 +568,17 @@ def tx(data, ser=None, wait=0.4, require_ack=True):
     require_ack=False (bulk restore of mixed message types) a missing ACK is
     logged but not treated as failure."""
     own = ser is None
+    acquired = False
     try:
         if own:
             _usb_lock.acquire()
+            acquired = True
             ser = _usb_open()
         ser.write(bytes(data)); ser.flush()
         time.sleep(wait)
         ack = ser.read(ser.in_waiting or 1)
-        ok = bool(ack) or not require_ack
+        acked = bool(ack) and USB_WRITE_ACK in ack
+        ok = acked or not require_ack
         log('success' if ok else 'error',
             f'USB write {len(data)}B → ack {ack.hex() if ack else "(none)"}')
         return ok
@@ -581,8 +586,14 @@ def tx(data, ser=None, wait=0.4, require_ack=True):
         log('error', f'USB write failed: {e}')
         return False
     finally:
-        if own and ser is not None:
-            ser.close(); _usb_lock.release()
+        if own:
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            if acquired:
+                _usb_lock.release()
 
 # ── USB Direct transport (v6 protocol over /dev/cu.usbserial @ 230400) ──────────
 # See USB_DIRECT_MAC.md. Device must be at FTDI PID 0x6015 (native serial port).
@@ -611,6 +622,15 @@ def usb_find_port():
         if g:
             return g[0]
     elif system == 'Linux':
+        # Prefer an FTDI VID match so a second USB-serial adapter is not grabbed.
+        try:
+            from serial.tools import list_ports
+            ftdi = sorted(p.device for p in list_ports.comports()
+                          if getattr(p, 'vid', None) == FTDI_VID)
+            if ftdi:
+                return ftdi[0]
+        except Exception:
+            pass
         g = sorted(glob.glob('/dev/ttyUSB*'))
         if g:
             return g[0]
@@ -814,6 +834,19 @@ def usb_load():
     log('success', f'USB Direct: {len(recs)} live presets from {port}')
     return len(recs), port
 
+def load_offline_reference():
+    """Load the bundled DIN reference so the editor is browsable with no hardware.
+    Does NOT arm Restore .syx — that requires an explicit user-loaded backup."""
+    global _din_pristine, _live_aux, _live_global_cfg, aux_source, _restore_src
+    load_bytes(open(DIN_REFERENCE, 'rb').read())
+    _din_pristine = bytes(dump_raw)
+    _live_aux = None
+    _live_global_cfg = None
+    aux_source = 'reference'
+    _restore_src = None
+    log('info', f'Offline: loaded bundled reference {os.path.basename(DIN_REFERENCE)}')
+    return len(dump_map)
+
 def apply_aux_source(source):
     """Rebuild dump_raw + loopdefs from either the live device aux read or the
     capture-time DIN reference. 'live' overlays the cmd 0x08/0x0B values onto the
@@ -844,7 +877,10 @@ def apply_aux_source(source):
     return aux_source
 
 # ── Flask ──────────────────────────────────────────────────────────────────────
-app=Flask(__name__); app.config['SECRET_KEY']='lrv10'
+app=Flask(__name__)
+# Per-process secret (sessions are not persisted). Override with FAMC_SECRET_KEY
+# only if a stable key is required across restarts.
+app.config['SECRET_KEY'] = os.environ.get('FAMC_SECRET_KEY') or secrets.token_hex(32)
 # This editor is an UNAUTHENTICATED local tool that can write to your hardware.
 # It must only ever be reachable from this machine — restrict Socket.IO CORS to
 # the two local origins, bind localhost (see __main__), and guard every state-
@@ -863,8 +899,22 @@ def _is_local_request():
     blocks another website's JS / DNS-rebinding from driving this server."""
     origin = request.headers.get('Origin')
     if origin is not None:
-        return origin.split('://', 1)[-1] in _LOCAL_HOSTS
-    return (request.host or '') in _LOCAL_HOSTS
+        hostport = origin.split('://', 1)[-1]
+        return hostport in _LOCAL_HOSTS
+    host = request.host or ''
+    if host in _LOCAL_HOSTS:
+        return True
+    # Werkzeug may omit the default port from Host (`localhost` vs `localhost:80`).
+    if ':' not in host and host in ('127.0.0.1', 'localhost') and PORT in (80, 443):
+        return True
+    return False
+
+@app.before_request
+def _guard_local_host():
+    """Apply the local Host/Origin check to every route, including GETs that
+    previously leaked rig data under DNS rebinding (`/api/loopdefs`, `/api/log`)."""
+    if not _is_local_request():
+        abort(403)
 
 def require_local_csrf(fn):
     """Decorator for routes with state-changing methods: the request must be local
@@ -904,6 +954,16 @@ def conn_state():
             'restore_src': _restore_src,
             'version': APP_VERSION}
 
+def write_refusal():
+    """Why an edit must not be sent to the device yet, or None if it may be.
+    Until Connect has read the device, the loaded data is the bundled reference
+    (it is there from launch), and every write packet is built on top of it."""
+    if not usb_find_port():
+        return 'Router not found on USB. Plug it in (at PID 0x6015) and click Connect.'
+    if not _connected:
+        return 'Connect to the Router first.'
+    return None
+
 def emit_conn_state():
     try: socketio.emit('conn_state', conn_state())
     except Exception: pass
@@ -920,8 +980,13 @@ def index(): return render_template_string(HTML)
 @app.route('/vendor/<path:fname>')
 def vendor_file(fname):
     """Serve vendored client assets (e.g. socket.io) locally — no CDN needed."""
-    path = os.path.join(APP_DIR, 'vendor', fname)
-    if not os.path.isfile(path):
+    vendor_root = os.path.realpath(os.path.join(APP_DIR, 'vendor'))
+    path = os.path.realpath(os.path.join(vendor_root, fname))
+    try:
+        contained = os.path.commonpath([vendor_root, path]) == vendor_root
+    except ValueError:
+        contained = False
+    if not contained or not os.path.isfile(path):
         abort(404)
     return send_file(path, mimetype='application/javascript')
 
@@ -967,13 +1032,13 @@ def api_preset(pidx):
         abort(403)
     m=dump_map.get(pidx)
     if not m:
-        return jsonify({'connections':[],'gains':[112]*16,'trim':[0]*16,
+        return jsonify({'connections':[],'gains':[127]*16,'trim':[0]*16,
                         'amps':[0]*4,'mode':'loop','name_full':'','name_nick':'',
                         'active':False,'schema':5,'loaded':False})
     # USB model stores precomputed connections; fall back to DIN decode if present.
     conns = m['connections'] if 'connections' in m else decode_routing(m['decoded'])
     return jsonify({'connections':conns,
-                    'gains':m.get('gains',[112]*16),
+                    'gains':m.get('gains',[127]*16),
                     'trim':m.get('trim',[0]*16),
                     'amps':m.get('amps',[0]*4),
                     'mode':m.get('mode','loop'),
@@ -1016,9 +1081,9 @@ def api_write_preset():
         return jsonify({'ok':False,
             'error':f'No write-base for preset {pidx+1}. Click Connect to load the device.'})
     pkt = splice_preset(m['raw'], updates)
-    if not usb_find_port():
-        return jsonify({'ok':False,
-            'error':'Router not found on USB. Plug it in (at PID 0x6015) and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     ok = tx(pkt)
     if ok:
         # Keep the working-state view in sync WITHOUT switching to DIN-decoded
@@ -1067,8 +1132,9 @@ def api_global_ties():
     # POST
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     ties = (request.json or {}).get('ties') or {}
     new_raw = bytearray(dump_raw)
     apply_global_ties(new_raw, ties)
@@ -1096,8 +1162,9 @@ def api_global_config():
     # POST
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     cfg = (request.json or {}).get('config') or {}
     new_raw = bytearray(dump_raw)
     try:
@@ -1121,8 +1188,9 @@ def api_write_loopdef():
     global dump_raw, loopdefs
     if not dump_raw:
         return jsonify({'ok':False, 'error':'Connect to the Router first.'})
-    if not usb_find_port():
-        return jsonify({'ok':False, 'error':'Router not found on USB. Plug it in and click Connect.'})
+    refusal = write_refusal()
+    if refusal:
+        return jsonify({'ok':False, 'error':refusal})
     d = request.json or {}
     idx = int(d.get('idx', -1))
     if not (0 <= idx < LOOPDEF_COUNT):
@@ -1186,9 +1254,11 @@ def api_restore_all():
 @app.route('/api/clear',methods=['POST'])
 @require_local_csrf
 def api_clear():
-    global dump_msgs,dump_map,_din_pristine,_live_aux,aux_source,_connected,_restore_src
-    dump_msgs=[]; dump_map={}
-    _din_pristine=b''; _live_aux=None; aux_source='live'; _connected=False
+    global dump_msgs,dump_map,dump_raw,loopdefs,_din_pristine,_live_aux
+    global _live_global_cfg,aux_source,_connected,_restore_src
+    dump_msgs=[]; dump_map={}; dump_raw=b''; loopdefs=[]
+    _din_pristine=b''; _live_aux=None; _live_global_cfg=None
+    aux_source='live'; _connected=False
     _restore_src=None
     emit_conn_state()
     return jsonify({'ok':True})
@@ -1204,7 +1274,13 @@ def api_send_raw():
 
 @app.route('/api/log')
 def api_log():
-    return jsonify({'entries':log_msgs[int(request.args.get('since',0)):],'total':len(log_msgs)})
+    try:
+        since = int(request.args.get('since', 0))
+    except (TypeError, ValueError):
+        since = 0
+    if since < 0:
+        since = 0
+    return jsonify({'entries':log_msgs[since:],'total':len(log_msgs)})
 
 @app.route('/api/names',methods=['GET','POST'])
 @require_local_csrf
@@ -2148,7 +2224,8 @@ window.__csrfReady = fetch('/api/csrf').then(r=>r.json())
   window.fetch = async function(url, opts={}){
     const method = (opts.method||'GET').toUpperCase();
     const local = typeof url==='string' &&
-      (url.startsWith('/') || url.includes('127.0.0.1:5005') || url.includes('localhost:5005'));
+      (url.startsWith('/') || url.startsWith(window.location.origin + '/')
+       || url === window.location.origin);
     if(method!=='GET' && method!=='HEAD' && local){
       if(!window.__csrf) await window.__csrfReady;     // ensure token before first write
       opts.headers = Object.assign({}, opts.headers, {'X-CSRF-Token': window.__csrf});
@@ -2213,6 +2290,11 @@ window.__csrfReady = fetch('/api/csrf').then(r=>r.json())
   };
 })();
 
+function escHtml(s){
+  return String(s ?? '').replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 const sock = io();
 let preset = 0;                // current preset index 0-255
 let conns  = [];               // [{in_ch,out_ch,color}]
@@ -2227,7 +2309,7 @@ let names  = {preset:Array.from({length:256},(_,i)=>'Preset '+(i+1)),
 let pstate = {
   name_full:'', name_nick:'', mode:'loop',
   trim: Array(16).fill(0),
-  gains: Array(16).fill(112),
+  gains: Array(16).fill(127),
   amps: Array(4).fill(0),
   loaded:false
 };
@@ -2514,6 +2596,7 @@ function renderConnState(s){
     if(!el) continue;
     el.style.opacity = armed ? '' : '.4';
     el.style.cursor  = armed ? '' : 'not-allowed';
+    el.style.pointerEvents = armed ? '' : 'none';
     el.title = armed
       ? `DESTRUCTIVE: write every record from "${s.restore_src}" to the device`
       : 'Load a .syx backup first — this writes that backup over every record on the device';
@@ -2598,7 +2681,7 @@ async function loadPreset(){
     name_nick: d.name_nick || '',
     mode:      d.mode || 'loop',
     trim:      (d.trim  && d.trim.length===16)  ? d.trim.slice()  : Array(16).fill(0),
-    gains:     (d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(112),
+    gains:     (d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(127),
     amps:      (d.amps  && d.amps.length===4)   ? d.amps.slice()  : Array(4).fill(0),
     loop_g1:   (d.loop_g1 && d.loop_g1.length===16) ? d.loop_g1.map(s=>({...s})) : emptyGroup.map(s=>({...s})),
     loop_g2:   (d.loop_g2 && d.loop_g2.length===16) ? d.loop_g2.map(s=>({...s})) : emptyGroup.map(s=>({...s})),
@@ -2669,7 +2752,7 @@ function loopOptionsHtml(selected){
   let h = `<option value="0"${selected===0?' selected':''}>DISABLE</option>`;
   for(let i=1; i<=30; i++){
     const name = (loopdefs[i-1] && loopdefs[i-1].full_name) || `Loop #${i.toString().padStart(3,'0')}`;
-    h += `<option value="${i}"${selected===i?' selected':''}>${i.toString().padStart(2,'0')}|${name}</option>`;
+    h += `<option value="${i}"${selected===i?' selected':''}>${i.toString().padStart(2,'0')}|${escHtml(name)}</option>`;
   }
   return h;
 }
@@ -2772,8 +2855,8 @@ function renderLoopDefsPanel(){
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${num}</td>
-      <td><input type="text" id="ld-name-${idx}" value="${(ld.full_name||'').replace(/"/g,'&quot;')}" maxlength="14" style="width:100%"></td>
-      <td><input type="text" id="ld-nick-${idx}" value="${(ld.nick_name||'').replace(/"/g,'&quot;')}" maxlength="8" style="width:100%"></td>
+      <td><input type="text" id="ld-name-${idx}" value="${escHtml(ld.full_name||'')}" maxlength="14" style="width:100%"></td>
+      <td><input type="text" id="ld-nick-${idx}" value="${escHtml(ld.nick_name||'')}" maxlength="8" style="width:100%"></td>
       <td><select id="ld-chan-${idx}">${chanOpts}</select></td>
       <td><select id="ld-spill-${idx}">
         <option value="0"${!ld.spill?' selected':''}>NO</option>
@@ -2997,8 +3080,8 @@ function renderMixer(kind){
   const container = document.getElementById(containerId);
   if(!container) return;
   const chans = kind==='trim' ? TRIM_CHANS : GAIN_HW_CHANS;
-  const max = kind==='trim' ? 33 : 255;
-  const def = kind==='trim' ? 0 : 112;
+  const max = kind==='trim' ? 33 : 127;
+  const def = kind==='trim' ? 0 : 127;
   const vals = kind==='trim' ? pstate.trim : pstate.gains;
   container.innerHTML = '';
   chans.forEach(ch => {
@@ -3011,7 +3094,7 @@ function renderMixer(kind){
     strip.title = disabled ? 'Channel has no physical trim pot' : '';
     const label = (kind==='trim' ? names.chan[i] : names.out[i]) || `Ch ${ch}`;
     strip.innerHTML = `
-      <div class="mx-lbl">${label}</div>
+      <div class="mx-lbl">${escHtml(label)}</div>
       <div class="mx-ch">${ch.toString().padStart(2,'0')}</div>
       <div class="mx-rail">
         <input type="range" class="mx-fader" min="0" max="${max}" value="${cur}"
@@ -3076,7 +3159,7 @@ function buildJacks(){
     const lr=document.createElement('div');
     lr.className='jr'+(ic?' conn':'');
     lr.innerHTML=`<div class="jsk${ic?' lit':''}" id="lsk${ch}"></div>
-      <div class="jinfo"><div class="jn">${inn}</div>
+      <div class="jinfo"><div class="jn">${escHtml(inn)}</div>
       <div class="jid${ic?' lit':''}">IN ${String(ch).padStart(2,'0')}${ic?' ×'+ic:''}</div></div>`;
     lr.querySelector('.jsk').addEventListener('mousedown',e=>startDrag(e,'in',ch));
     jl.appendChild(lr);
@@ -3084,7 +3167,7 @@ function buildJacks(){
     const rr=document.createElement('div');
     rr.className='jr'+(oc?' conn':'');
     rr.innerHTML=`<div class="jinfo" style="text-align:right">
-      <div class="jn">${outn}</div>
+      <div class="jn">${escHtml(outn)}</div>
       <div class="jid${oc?' lit':''}" style="text-align:right">${oc?'×'+oc+' ':''}OUT ${String(ch).padStart(2,'0')}</div></div>
       <div class="jsk${oc?' lit':''}" id="rsk${ch}"></div>`;
     rr.querySelector('.jsk').addEventListener('mousedown',e=>startDrag(e,'out',ch));
@@ -3183,7 +3266,7 @@ function statsUpdate(){
 
 // ── Toolbar actions ───────────────────────────────────────────────────────────
 async function clearAll(){if(!(await uiConfirm('Clear all connections for this preset?',{okText:'Clear',danger:true})))return;conns=[];buildJacks();drawCables();markDirty();msg('Cleared','#ffcc00');}
-function make1to1(){conns=Array.from({length:16},(_,i)=>({in_ch:i+1,out_ch:i+1,color:COLORS[i%16]}));buildJacks();msg('⚠ 1:1 set','#ffcc00');}
+function make1to1(){conns=Array.from({length:16},(_,i)=>({in_ch:i+1,out_ch:i+1,color:COLORS[i%16]}));buildJacks();markDirty();msg('⚠ 1:1 set','#ffcc00');}
 function clearPreset(){clearAll();}
 
 // Reset the CURRENT preset's every field to factory defaults (the decoded
@@ -3368,7 +3451,7 @@ function snapFromServer(d){
     pstate:{
       name_full:d.name_full||'', name_nick:d.name_nick||'', mode:d.mode||'loop',
       trim: (d.trim  && d.trim.length===16)  ? d.trim.slice()  : Array(16).fill(0),
-      gains:(d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(112),
+      gains:(d.gains && d.gains.length===16) ? d.gains.slice() : Array(16).fill(127),
       amps: (d.amps  && d.amps.length===4)   ? d.amps.slice()  : Array(4).fill(0),
       loop_g1:(d.loop_g1 && d.loop_g1.length===16) ? d.loop_g1.map(s=>({...s})) : emptyLoopGroup(),
       loop_g2:(d.loop_g2 && d.loop_g2.length===16) ? d.loop_g2.map(s=>({...s})) : emptyLoopGroup(),
@@ -3462,7 +3545,7 @@ async function saveJSON(){
       name_nick:   ps ? ps.name_nick : (d.name_nick || ''),
       mode:        ps ? ps.mode      : (d.mode || 'loop'),
       connections: s  ? s.conns.map(c=>[c.in_ch,c.out_ch]) : (d.connections || []),
-      gains:       ps ? ps.gains : (d.gains || Array(16).fill(112)),
+      gains:       ps ? ps.gains : (d.gains || Array(16).fill(127)),
       trim:        ps ? ps.trim  : (d.trim  || Array(16).fill(0)),
       amps:        ps ? ps.amps  : (d.amps  || Array(4).fill(0)),
       loop_g1:     ps ? ps.loop_g1 : (d.loop_g1 || emptyLoopGroup()),
@@ -3605,7 +3688,7 @@ async function refreshLog(){
   const d=await fetch('/api/log?since=0').then(r=>r.json());
   const el=document.getElementById('logw');
   el.innerHTML=d.entries.slice(-100).map(e=>
-    `<div class="le ${e.level}"><span class="ts">[${e.ts}]</span><span class="m"> ${e.msg}</span></div>`
+    `<div class="le ${escHtml(e.level)}"><span class="ts">[${escHtml(e.ts)}]</span><span class="m"> ${escHtml(e.msg)}</span></div>`
   ).join('')||'<div style="color:#444">No activity yet.</div>';
   el.scrollTop=el.scrollHeight;
 }
@@ -3649,6 +3732,10 @@ if __name__=='__main__':
             except Exception:
                 pass
         sys.exit(0)
+    try:
+        load_offline_reference()
+    except Exception as e:
+        log('error', f'Could not load bundled reference dump: {e}')
     # Auto-open the browser unless headless/debug or explicitly disabled.
     if want_browser:
         try:

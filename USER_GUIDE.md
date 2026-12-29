@@ -189,9 +189,11 @@ pip install -r requirements.txt
 python app.py            # serves on http://localhost:5005 (and opens your browser)
 ```
 It opens **http://localhost:5005** automatically (`./run.sh` does the same in one command —
-see **[GETTING_STARTED.md](GETTING_STARTED.md)**). The editor is **localhost-only** (it can
-write to your hardware, so it deliberately isn't reachable from the rest of the network) and
-works fully **offline** — no internet needed next to the rack.
+see **[GETTING_STARTED.md](GETTING_STARTED.md)**). On launch the editor loads the bundled
+reference dump so you can browse and edit offline; **Connect** replaces that view with the
+live device. The editor is **localhost-only** (it can write to your hardware, so it
+deliberately isn't reachable from the rest of the network) and works fully **offline** —
+no internet needed next to the rack.
 
 ### Step 3 — connect
 

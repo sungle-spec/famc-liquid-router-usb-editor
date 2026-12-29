@@ -6,7 +6,7 @@ bundled reference dump, so you can explore everything before you ever plug in.
 
 ## 1. Prerequisites
 
-- **Python 3.9 or newer** — check with `python3 --version`
+- **Python 3.11 or newer** — check with `python3 --version` (3.9 and 3.10 are end-of-life)
 - **git** (or download the repo as a ZIP from GitHub)
 
 ## 2. Launch the editor (all platforms)
@@ -17,9 +17,9 @@ cd famc-liquid-router-usb-editor
 ./run.sh
 ```
 
-`run.sh` creates a virtualenv, installs the two dependencies, and starts the
-editor at **http://localhost:5005** (your browser opens automatically). On
-Windows, run the equivalent by hand:
+`run.sh` creates a virtualenv, installs the packages in `requirements.txt`, and
+starts the editor at **http://localhost:5005** (your browser opens automatically).
+On Windows, run the equivalent by hand:
 
 ```
 py -3 -m venv .venv
