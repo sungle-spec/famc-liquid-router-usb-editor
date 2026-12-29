@@ -138,7 +138,7 @@ with `/dev/ttyUSB*` as fallback) and Windows (FTDI VID via `pyserial`). Tests:
 | `docs/RIG_SETUP.md` | worked rig recipe: guitar in, 14 MIDI-switchable pedal loops, output + full MIDI CC chart |
 | `LICENSE` | MIT (our work) + third-party/hardware-risk notice |
 | `tests/` | protocol round-trip and HTTP/security tests (`pytest`) |
-| `.github/workflows/test.yml` | CI: install deps and run `pytest` on Python 3.9 and 3.12 |
+| `.github/workflows/test.yml` | CI: install deps and run `pytest` on Python 3.11 and 3.14 |
 | `scripts/eeprom_setup.py` | guided, idempotent EEPROM PID wizard (backup/verify/revert) |
 | `vendor/` | bundled Socket.IO client (offline) |
 | `docs/a16-review/` | archived security/UX review + patches (implemented — see its `STATUS.md`) |
