@@ -152,11 +152,12 @@ External review (`~/Downloads/a16improve/`) → implemented in phases, all verif
   this repo is the web editor only, and README/USER_GUIDE no longer mention the builds.
   The frozen-app hardening (APP_VERSION, port-derived origin guards, single-instance) stays
   in `app.py` because the web version benefits too.
-- **To resume:** the desktop CI checks this repo out as `./src`, so while both repos are
-  private it needs a `SRC_REPO_TOKEN` Actions secret (fine-grained PAT, Contents:read on
-  this repo). Also still open there: Actions artifact-quota wait (or tag-release path),
-  codesign/notarize + Windows signing, Windows/Linux live-device verification, optional
-  macos-13 Intel entry, app icons.
+- **To resume:** the desktop CI checks this repo out as `./src`. This editor repo is
+  public, so the default `GITHUB_TOKEN` can read it; a `SRC_REPO_TOKEN` secret is only
+  needed if the source is made private again. Also still open there: Actions
+  artifact-quota wait (or tag-release path), codesign/notarize + Windows signing,
+  Windows/Linux live-device verification, optional Intel macOS runner
+  (`macos-15-intel`; `macos-13` and `macos-14` labels are retired), app icons.
 
 ---
 

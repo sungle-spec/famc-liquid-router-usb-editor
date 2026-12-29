@@ -1,10 +1,11 @@
 # USB-Direct on macOS — SOLVED (2026-06-09)
 
-> **Status: read path fully working.** The Liquid Router can be read over a single
-> USB-B cable from a modern Apple-Silicon Mac (macOS Tahoe 26.x), with **no kext,
-> no DriverKit extension, and no Apple Developer account.** This document is the
-> source of truth; `USB_ON_MAC_PLAN.md`, `USB_ON_MAC_INVESTIGATION.md`, and
-> `USB_EXECUTION.md` are the earlier exploration phase and contain assumptions that
+> **Status: read and write over USB are working.** The Liquid Router can be read
+> and written over a single USB-B cable from a modern Apple-Silicon Mac (macOS
+> Tahoe 26.x), with **no kext, no DriverKit extension, and no Apple Developer
+> account.** This document is the source of truth. Earlier exploration notes
+> (`USB_ON_MAC_PLAN.md`, `USB_ON_MAC_INVESTIGATION.md`, `USB_EXECUTION.md`) lived
+> in the research phase and are not in this repo; they contained assumptions that
 > turned out wrong (notably the 31250 baud and "device ignores serial" conclusions).
 
 ## TL;DR
@@ -153,9 +154,9 @@ An earlier "USB write doesn't work" conclusion was wrong — it used the 31250 M
 skipped the handshake. Build the packet with `splice_preset()` (start from the preset's real
 512-byte bytes, splice edits in place — never reconstruct from decoded fields). Proven by
 `scripts/lr_usb_write.py` (identity / name / single-field / restore, all read-back-verified)
-and wired into the editor's `tx()`. Loop *groups* are not written from the editor: the DIN
-loop-group-2 region (`0x9A`+32) overlaps the gain region (`0xB8`), so the device keeps its
-own loop bytes.
+and wired into the editor's `tx()`. Loop *groups* **are** written from the editor
+(even byte = `(init<<7)|loop_ref` at `0x7A` / `0x9A`). An earlier overlap with the
+gain region was a wrong offset (`0xB8`); gains live at `0xB9`.
 
 **Note on framing:** because data bytes can be `0xF7`, records are **length-based**,
 not `F7`-delimited. A v6 dump is a ~41-byte header (the F0..F7 handshake/status
@@ -211,7 +212,8 @@ has `flags=0x0` (no hardened runtime / no library validation), so
   process): `clang -arch x86_64 -dynamiclib -O2 -o scripts/ARTIFACTS/lf_interpose.dylib scripts/lf_interpose.c`
 - Inject into a de-quarantined copy of the editor:
   `DYLD_INSERT_LIBRARIES=.../lf_interpose.dylib "<app>/Contents/MacOS/LF+ Editor"`
-- Capture: `scripts/ARTIFACTS/lf_dyld_capture.txt`.
+- Capture: `scripts/ARTIFACTS/lf_protocol_capture.txt` (the interposer itself
+  writes `/tmp/lf_dyld_capture.txt`; the committed copy was renamed).
 
 ## Scripts
 
@@ -242,9 +244,9 @@ handles the serial port and plain `pyserial` is enough).
       cmd `0x08`. Fixed the channel offsets (send `0x39/0x3A`, return `0x3B/0x3C` hi-lo;
       old code wrote only `0x3C`).
 - [x] **Global-tie writes verified** — land + reflected in cmd `0x0B` byte `0x70`.
-- [x] **Sync-All** (restore all 440 records on one handshake) works; **caveat:** it rewrites
-      every record from the *reference* dump, so it reverts any preset that has drifted from
-      it — only use with a fresh reference.
+- [x] **Restore .syx** (formerly Sync-All) writes every record from a **user-loaded**
+      backup on one handshake. It stays disabled after a plain Connect, because Connect
+      loads the bundled write-base reference rather than a dump of the attached device.
 - [x] **Live loop-defs/ties wired in (2026-06-10)** — connect now reads cmd `0x08`/`0x0B`
       and overlays them onto the DIN write-base, so both panels reflect the device. Spill
       byte (`0x16`) and the tie nibble-packing in byte `0x70` mapped against the reference;

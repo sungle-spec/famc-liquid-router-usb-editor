@@ -17,9 +17,9 @@ cd famc-liquid-router-usb-editor
 ./run.sh
 ```
 
-`run.sh` creates a virtualenv, installs the two dependencies, and starts the
-editor at **http://localhost:5005** (your browser opens automatically). On
-Windows, run the equivalent by hand:
+`run.sh` creates a virtualenv, installs the packages in `requirements.txt`, and
+starts the editor at **http://localhost:5005** (your browser opens automatically).
+On Windows, run the equivalent by hand:
 
 ```
 py -3 -m venv .venv

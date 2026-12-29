@@ -14,6 +14,10 @@ provenance and reference, not as outstanding work.
 
 **Verification:** `bash docs/a16-review/verify_security.sh` → 6/6 pass; `pytest tests/` → green.
 
+A later audit (this repo) also closed `/vendor/` path traversal, applied the local
+Host/Origin guard to GET routes, stopped hardcoding port 5005 in the CSRF fetch
+helper, and replaced the constant Flask `SECRET_KEY`.
+
 ## Deferred / needs the user
 - **§4.4 Web Serial** — a zero-backend Chrome rewrite. Consciously *not* built: it would
   reimplement the protocol in JS and undo the backend hardening above. It remains the long-term
